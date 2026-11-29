@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import tempfile
 from fpdf import FPDF
@@ -559,9 +560,10 @@ def build_mcq_json_prompt(
     elif traps_mode:
         focus_rules = f"""
 {multi_rule}
-- Special Focus (Traps, Look-Alikes & Integrations): Build questions specifically loaded with exam traps, easily confused look-alike entities/drugs/conditions/mechanisms, and high-yield cross-topic/cross-lecture integrations.
-- Include subtle distractors that test directionality (increase vs. decrease, agonist vs. antagonist, exception vs. rule) and close look-alikes.
-- In `explanation`, clearly point out the exact exam trap and how to distinguish the correct answer from the main look-alike distractor.
+- Special Focus (Pure Exam Traps & Look-Alikes ONLY): Every question must set a deliberate medical exam trap targeting common student pitfalls from the lecture material.
+- Build traps around: (1) close look-alikes/confusable drugs, organisms, labs, or conditions, (2) directionality reversals (increase vs. decrease, elevation vs. reduction, agonist vs. antagonist, induction vs. inhibition), (3) critical exceptions to general rules, or (4) subtle wording/clinical clues that flip the answer.
+- Make distractors plausible pitfalls rather than random or obviously wrong choices.
+- In `explanation`, clearly state: (a) what the trap is, (b) why the correct answer is right, and (c) why the closest look-alike/trap distractor is wrong.
 """
     else:
         focus_rules = f"""
@@ -580,9 +582,9 @@ Strict count rules:
 - Write ALL questions, options, and explanations strictly in English.
 {focus_rules}
 {avoid_block}
-- Each question must have exactly 4 options (list of 4 concise strings, each <= 85 characters for Telegram polls).
+- Each question must have 4 distinct, standalone options (list of 4 concise strings, each <= 85 characters for Telegram polls). Do NOT use "All of the above", "None of the above", or "Both A and B".
 - Question stem must be <= 260 characters.
-- Set `correct_option_id` as an integer from 0 to 3.
+- Set `correct_option_id` as an integer from 0 to 3, and distribute correct answers evenly across positions 0, 1, 2, and 3 (do NOT place all correct answers at index 0).
 - Do NOT use asterisks (*) in any field.
 
 Return valid JSON only in this exact structure:
@@ -590,8 +592,8 @@ Return valid JSON only in this exact structure:
   "questions": [
     {{
       "question": "Concise English clinical vignette or high-yield question",
-      "options": ["Option A", "Option B", "Option C", "Option D"],
-      "correct_option_id": 0,
+      "options": ["Distractor 1", "Distractor 2", "Correct Answer", "Distractor 3"],
+      "correct_option_id": 2,
       "explanation": "Brief high-yield explanation in English"
     }}
   ]
@@ -617,7 +619,7 @@ def build_mode_prompt(
         else "Note: Focus strictly on this single selected lecture.\n"
     )
     more_count_note = (
-        "Strict count rule: Generate AT LEAST 15 new questions (minimum 15; open maximum depending on lecture richness). Do NOT output fewer than 15 questions.\n"
+        "Strict count rule: Generate AT LEAST 15 new questions total across the set (minimum 15; open maximum depending on lecture richness). Do NOT output fewer than 15 questions.\n"
         if is_more
         else ""
     )
@@ -633,9 +635,18 @@ def build_mode_prompt(
 """
     elif mode == "mix":
         task_instruction = f"""
-{multi_note}{more_count_note}Generate a focused high-yield Mix of English MCQs (vignettes/exam traps) and concise English SAQs from the most testable parts of the provided material.
-- Include clear answers and brief high-yield explanations in English.
-- Do NOT use asterisks (*), markdown headers (#), or markdown tables. Present comparisons as clean structured lines instead of tables.
+{multi_note}{more_count_note}Generate a well-structured, exam-style Mix practice set in English from the highest-yield testable points of the provided material.
+Follow this exact two-part structure so the student can test themselves cleanly:
+
+Part 1: High-Yield MCQs (Clinical Vignettes & Exam Traps)
+- List numbered MCQs with 4 standalone choices (A, B, C, D). Do NOT use "All of the above", "None of the above", or "Both A and B".
+- Do NOT put the answer right below each MCQ; instead, list all MCQ answers and brief high-yield explanations together right under "MCQ Answer Key & Explanations" at the end of Part 1.
+
+Part 2: High-Yield SAQs & Comparisons
+- List numbered Short Answer Questions focusing on mechanisms, key distinctions, and cross-topic comparisons (especially when multiple lectures are provided).
+- Put all concise model answers together right under "SAQ Model Answers" at the end of Part 2 so the student can answer first before checking.
+
+- Do NOT use asterisks (*), markdown headers (#), or markdown tables. Present comparisons as clean dash lines (- ).
 {avoid_block}
 """
     elif mode == "summary":
@@ -677,7 +688,7 @@ def get_choices_keyboard(
     keyboard = [
         [
             InlineKeyboardButton("MCQ Poll (High-Yield)", callback_data="mode_mcq"),
-            InlineKeyboardButton("MCQ Traps & Mix", callback_data="mode_traps"),
+            InlineKeyboardButton("MCQ Traps", callback_data="mode_traps"),
         ],
         [
             InlineKeyboardButton("SAQ", callback_data="mode_saq"),
@@ -869,10 +880,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"1. أرسل ملف محاضرة بصيغة PDF (ويمكنك تجميع حتى {MAX_LECTURES_PER_SESSION} محاضرات في الجلسة).\n"
         "2. اختر من الأزرار لتوليد محتوى لمحاضرة محددة أو مجمّع على الكل:\n"
         "   - MCQ Poll (أسئلة تفاعلية كـ Poll بحد أدنى 30 سؤال + تصدير PDF بخط واضح)\n"
-        "   - MCQ Traps & Mix (أسئلة MCQ مليانة فخاخ امتحانات ومتشابهات وتجميعات)\n"
+        "   - MCQ Traps (أسئلة MCQ مركزة على فخاخ الامتحانات والمتشابهات والتركّات الدقيقة)\n"
         "   - Cross-Links (يظهر عند وجود أكتر من محاضرة لربط ومقارنة المحاضرات)\n"
         "   - SAQ (أسئلة قصيرة بالإنجليزية + تصدير PDF منسق)\n"
-        "   - Mix (مزيج MCQ + SAQ بدون نجوم + تصدير PDF منسق)\n"
+        "   - Mix (مزيج منظم MCQ + SAQ مع إجابات مفصولة لاختبار نفسك + تصدير PDF)\n"
         "   - Summary (PDF) (ملخص High-Yield منسق بصيغة PDF بخط واضح)\n"
         "   - Anki Ready (.txt) (ملف جاهز للاستيراد المباشر بفاصل Tab)\n\n"
         f"{get_active_status_text(context, lectures)}"
@@ -965,11 +976,19 @@ def parse_mcq_json(raw_text: str) -> list[dict]:
         exp = clean_plain_text(str(item.get("explanation", "")))
 
         if q and len(opts) >= 2 and isinstance(correct_id, int) and 0 <= correct_id < len(opts):
+            # خلط الاختيارات عشوائيًا لكل سؤال مع تتبّع الموقع الجديد للإجابة الصحيحة لمنع تمركزها في A
+            indexed_opts = list(enumerate(opts))
+            random.shuffle(indexed_opts)
+            shuffled_opts = [opt_text for _, opt_text in indexed_opts]
+            new_correct_id = next(
+                new_i for new_i, (orig_i, _) in enumerate(indexed_opts) if orig_i == correct_id
+            )
+
             valid_items.append(
                 {
                     "question": q,
-                    "options": opts,
-                    "correct_option_id": correct_id,
+                    "options": shuffled_opts,
+                    "correct_option_id": new_correct_id,
                     "explanation": exp,
                 }
             )
@@ -1053,7 +1072,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     if action == "export_mcq_pdf":
         mcq_items = context.user_data.get("last_mcq_items")
         if not mcq_items:
-            await query.message.reply_text("لا توجد أسئلة MCQ محفوظة حاليًا. اضغط على MCQ Poll أو MCQ Traps & Mix أولًا.")
+            await query.message.reply_text("لا توجد أسئلة MCQ محفوظة حاليًا. اضغط على MCQ Poll أو MCQ Traps أولًا.")
             return
 
         pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF للأسئلة الكاملة بخط واضح...")
@@ -1244,7 +1263,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             if is_links:
                 label = "Cross-Lecture Links"
             elif is_traps:
-                label = "MCQ Traps & Mix"
+                label = "MCQ Traps"
             else:
                 label = "MCQ"
 
