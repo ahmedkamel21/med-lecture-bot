@@ -727,22 +727,29 @@ def build_mcq_json_prompt(
 - Special Focus (Cross-Lecture Links & Comparisons ONLY): Every single question must explicitly bridge or compare TWO OR MORE of the provided lectures ({num_lectures} lectures total).
 - Focus on differential diagnoses across lectures, drug/mechanism/pathway comparisons between different lectures, overlapping clinical presentations, or cause-effect/complication/treatment links spanning multiple lectures.
 - Do NOT make isolated single-lecture trivia questions when a cross-lecture link or comparison can be tested.
-- In `explanation`, explicitly state which lectures are connected and the exact comparative or mechanistic link between them.
+- Each question must have 4 options. Most questions should keep options short and crisp (2–6 words, <= 55 chars), while at most 1–2 questions may use slightly longer options if needed; whenever any question uses longer options, make ALL options in that same question similarly detailed/long so none stands out, and make distractors plausible traps. Do NOT use "All of the above", "None of the above", or "Both A and B".
+- In `explanation`, briefly state which lectures are connected, why the right answer fits, and why the closest distractor is a trap.
 """
     elif traps_mode:
         focus_rules = f"""
 {multi_rule}
-- Special Focus (Pure Exam Traps & Look-Alikes ONLY): Every question must set a deliberate medical exam trap targeting common student pitfalls from the lecture material.
-- Build traps around: (1) close look-alikes/confusable drugs, organisms, labs, or conditions, (2) directionality reversals (increase vs. decrease, elevation vs. reduction, agonist vs. antagonist, induction vs. inhibition), (3) critical exceptions to general rules, or (4) subtle wording/clinical clues that flip the answer.
-- Make distractors plausible pitfalls rather than random or obviously wrong choices.
-- In `explanation`, clearly state: (a) what the trap is, (b) why the correct answer is right, and (c) why the closest look-alike/trap distractor is wrong.
+- Special Focus (Pure Exam Traps, Similarities & Differences ONLY): Every question must set a deliberate medical exam trap targeting common student pitfalls from the lecture material.
+- Include a strong mix of:
+  (1) Similarities & Differences traps: what two closely related entities/drugs/conditions/mechanisms share vs. the exact feature/exception/difference that separates them in exams ("Which statement is TRUE regarding similarities/differences between X and Y?", "Which feature distinguishes X from Y?", "Which shared feature is FALSE for Y?").
+  (2) Look-alikes & confusable terms/drugs/organisms/labs.
+  (3) Directionality reversals (increase vs. decrease, elevation vs. reduction, agonist vs. antagonist, induction vs. inhibition) and critical exceptions.
+- FLEXIBLE OPTION COUNT (3 to 5 options): You do NOT have to use 4 options for every trap question; vary naturally between 3, 4, or 5 options depending on what best sets the trap.
+- NATURAL LENGTH & MATCHED TRAP OPTIONS: Keep most trap questions' options concise (<= 55 chars), while allowing 1–2 questions in the set to have longer options when genuinely needed—AND whenever a question uses longer options, make ALL options within that same question similarly long and plausible so the correct answer is never given away by length alone.
+- COMBINATION / ALL-OF-ABOVE OPTIONS ALLOWED IN TRAPS MODE ONLY: You may include options such as "Both A and B", "Both 1 and 2", "All of the above", or "None of the above" (written as clean standalone text without letter references that break after shuffling—e.g., use clear descriptive/combined phrasing or "All listed items" / "None of the above" / "Both mechanisms" so it stays accurate even when options are shuffled!). Vary whether a combined option is the true answer or a deliberate trap.
+- In `explanation`, clearly state: (a) the trap or similarity/difference point, (b) why the correct answer is right, and (c) why the closest distractor/trap is wrong.
 """
     else:
         focus_rules = f"""
 {multi_rule}
 - Special Focus (Balanced High-Yield Exam Mastery): Balance questions across (1) concise clinical vignettes testing diagnosis, next step, or underlying etiology, (2) core mechanisms and pathophysiology/pharmacology principles, and (3) high-yield adverse effects, contraindications, key distinctions, and exam-tested exceptions.
 - Avoid dry definition-recitation questions and low-yield trivia; make each question test genuine exam reasoning.
-- In `explanation`, state concisely why the correct option is right and briefly note why the main distractor does not fit.
+- Each question must have 4 options. Keep the vast majority of questions' options short and crisp (ideally 2–6 words, <= 55 chars) with plausible, tempting distractors (opposite effects, close look-alikes, common pitfalls). Allow at most 1–2 questions in the batch to use longer options if genuinely needed, and if any question has longer options, make ALL 4 options in that question similarly long and tricky so none gives away the answer. Do NOT use "All of the above", "None of the above", or "Both A and B".
+- In `explanation`, briefly state why the correct option is right and why the main distractor is wrong.
 """
 
     avoid_block = build_avoid_duplicates_block(seen_questions or [])
@@ -755,9 +762,9 @@ Strict count rules:
 - Write ALL questions, options, and explanations strictly in English.
 {focus_rules}
 {avoid_block}
-- Each question must have 4 distinct, standalone options (list of 4 concise strings, each <= 85 characters for Telegram polls). Do NOT use "All of the above", "None of the above", or "Both A and B".
 - Question stem must be <= 260 characters.
-- Set `correct_option_id` as an integer from 0 to 3, and distribute correct answers evenly across positions 0, 1, 2, and 3 (do NOT place all correct answers at index 0).
+- Keep `explanation` concise (1–2 short sentences max).
+- Set `correct_option_id` as a valid 0-based index within the question's `options` array, and distribute correct answers evenly across available option positions (do NOT place all correct answers at index 0).
 - Do NOT use asterisks (*) in any field.
 
 Return valid JSON only in this exact structure:
@@ -765,9 +772,9 @@ Return valid JSON only in this exact structure:
   "questions": [
     {{
       "question": "Concise English clinical vignette or high-yield question",
-      "options": ["Distractor 1", "Distractor 2", "Correct Answer", "Distractor 3"],
-      "correct_option_id": 2,
-      "explanation": "Brief high-yield explanation in English"
+      "options": ["Option 1", "Option 2", "Option 3"],
+      "correct_option_id": 1,
+      "explanation": "Concise high-yield explanation in English"
     }}
   ]
 }}
@@ -815,8 +822,8 @@ For each numbered question:
 Follow this exact two-part structure so the student can test themselves cleanly:
 
 Part 1: High-Yield MCQs (Clinical Vignettes & Exam Traps)
-- List numbered MCQs with 4 standalone choices (A, B, C, D). Do NOT use "All of the above", "None of the above", or "Both A and B".
-- Do NOT put the answer right below each MCQ; instead, list all MCQ answers and brief high-yield explanations together right under "MCQ Answer Key & Explanations" at the end of Part 1.
+- List numbered MCQs with 4 choices (A, B, C, D). Keep most choices short and crisp (2–6 words, <= 55 chars) with plausible, tempting distractors; allow at most 1–2 questions to use longer choices, and when any question uses longer choices, make ALL 4 choices in that question similarly long and tricky so none gives away the answer. Do NOT use "All of the above", "None of the above", or "Both A and B".
+- Do NOT put the answer right below each MCQ; instead, list all MCQ answers and concise 1–2 sentence explanations together right under "MCQ Answer Key & Explanations" at the end of Part 1.
 
 Part 2: High-Yield SAQs & Comparisons
 - List numbered Short Answer Questions focusing on mechanisms, key distinctions, and cross-topic comparisons (especially when multiple lectures are provided).
@@ -1066,8 +1073,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "أهلًا بك في بوت مذاكرة الطب (High-Yield - English Exams)\n\n"
         f"1. أرسل ملف محاضرة بصيغة PDF (ويمكنك تجميع حتى {MAX_LECTURES_PER_SESSION} محاضرات في الجلسة).\n"
         "2. اختر من الأزرار لتوليد محتوى لمحاضرة محددة أو مجمّع على الكل:\n"
-        "   - MCQ Poll (أسئلة تفاعلية كـ Poll بحد أدنى 30 سؤال + تصدير PDF مع هايلايتر)\n"
-        "   - MCQ Traps (أسئلة MCQ مركزة على فخاخ الامتحانات والمتشابهات والتركّات الدقيقة)\n"
+        "   - MCQ Poll (اختيارات قصيرة وفخاخ مغرية بحد أدنى 30 سؤال + تصدير PDF مع هايلايتر)\n"
+        "   - MCQ Traps (فخاخ الامتحان، المتشابهات والاختلافات، 3–5 اختيارات وخيارات مجمّعة ذكية)\n"
         "   - Cross-Links (يظهر عند وجود أكتر من محاضرة لربط ومقارنة المحاضرات)\n"
         "   - SAQ (أسئلة قصيرة مركزة على الآليات والمقارنات + إجابات نموذجية + تصدير PDF مع هايلايتر)\n"
         "   - Mix (مزيج منظم MCQ + SAQ مع إجابات مفصولة لاختبار نفسك + تصدير PDF مع هايلايتر)\n"
@@ -1137,7 +1144,7 @@ async def send_long_text(chat, text: str) -> None:
         await chat.send_message(cleaned[i : i + chunk_size])
 
 
-def parse_mcq_json(raw_text: str) -> list[dict]:
+def parse_mcq_json(raw_text: str, allow_variable_options: bool = False) -> list[dict]:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
@@ -1149,16 +1156,19 @@ def parse_mcq_json(raw_text: str) -> list[dict]:
     if not isinstance(items, list):
         return []
 
+    max_opt_len = 85 if allow_variable_options else 80
+    max_opts_count = 6 if allow_variable_options else 4
+
     valid_items = []
     for item in items:
         if not isinstance(item, dict):
             continue
         q = clean_plain_text(str(item.get("question", "")))[:280]
         opts = [
-            clean_plain_text(str(o))[:90]
+            clean_plain_text(str(o))[:max_opt_len]
             for o in (item.get("options") or [])
             if clean_plain_text(str(o))
-        ][:10]
+        ][:max_opts_count]
         correct_id = item.get("correct_option_id", 0)
         exp = clean_plain_text(str(item.get("explanation", "")))
 
@@ -1406,12 +1416,12 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=MEDICAL_HIGH_YIELD_SYSTEM_PROMPT,
-                    temperature=0.38 if (is_traps or is_links or is_more) else 0.3,
+                    temperature=0.4 if (is_traps or is_links or is_more) else 0.3,
                     response_mime_type="application/json",
                 ),
             )
             raw_out = response.text or ""
-            new_mcq_items = parse_mcq_json(raw_out)
+            new_mcq_items = parse_mcq_json(raw_out, allow_variable_options=is_traps)
 
             if not new_mcq_items:
                 await wait_msg.edit_text("لم أتمكن من تنسيق أسئلة الـ Poll بشكل صحيح. حاول مرة أخرى.")
