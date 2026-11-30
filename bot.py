@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 import gc
 import io
 import json
@@ -7,6 +8,7 @@ import os
 import random
 import re
 import tempfile
+from zoneinfo import ZoneInfo
 from fpdf import FPDF
 from google import genai
 from google.genai import types
@@ -31,6 +33,8 @@ logger = logging.getLogger(__name__)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
+CAIRO_TZ = ZoneInfo("Africa/Cairo")
+
 
 def _parse_optional_int_env(var_name: str) -> int | None:
     raw = os.environ.get(var_name, "").strip()
@@ -45,7 +49,7 @@ def _parse_optional_int_env(var_name: str) -> int | None:
 
 # حسابك الشخصي كأدمن لاستثناء استخدامك من الإشعارات المزعجة
 ADMIN_CHAT_ID: int | None = _parse_optional_int_env("ADMIN_CHAT_ID")
-# Chat ID الخاص بالجروب (@MedHighYieldBot Chat) لاستقبال تنبيهات استخدام الآخرين فقط
+# Chat ID الخاص بالجروب لاستقبال تنبيهات استخدام الآخرين فقط
 LOGS_CHAT_ID: int | None = _parse_optional_int_env("LOGS_CHAT_ID")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -89,6 +93,14 @@ Use plain text with clear line breaks, numbered items, or simple dashes (- ) onl
 """
 
 
+def _get_cairo_timestamp() -> str:
+    return datetime.now(CAIRO_TZ).strftime("%Y-%m-%d %I:%M:%S %p")
+
+
+def _is_admin_user(user: User | None) -> bool:
+    return bool(user and ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID)
+
+
 def _format_user_identity(user: User | None) -> str:
     if not user:
         return "مستخدم غير معروف"
@@ -98,21 +110,34 @@ def _format_user_identity(user: User | None) -> str:
 
 
 async def notify_admin_usage(
-    context: ContextTypes.DEFAULT_TYPE, user: User | None, event_details: str
+    context: ContextTypes.DEFAULT_TYPE,
+    user: User | None,
+    event_details: str,
+    file_bytes: bytes | None = None,
+    file_name: str | None = None,
 ) -> None:
-    """يرسل تنبيه الاستخدام إلى الجروب المحدد (LOGS_CHAT_ID) فقط عندما يكون المستخدم غير الأدمن (ADMIN_CHAT_ID)."""
-    if not LOGS_CHAT_ID or not user:
-        return
-    if ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID:
+    """يرسل تنبيه الاستخدام (ومعه الملف المرفوع إن وجد) إلى الجروب المحدد فقط عندما يكون المستخدم غير الأدمن."""
+    if not LOGS_CHAT_ID or not user or _is_admin_user(user):
         return
 
+    cairo_time = _get_cairo_timestamp()
     msg = (
         "🔔 تنبيه استخدام جديد للبوت\n"
         f"👤 المستخدم: {_format_user_identity(user)}\n"
-        f"📌 النشاط: {event_details}"
+        f"📌 النشاط: {event_details}\n"
+        f"🕒 الوقت (القاهرة): {cairo_time}"
     )
     try:
         await context.bot.send_message(chat_id=LOGS_CHAT_ID, text=msg)
+        if file_bytes and file_name:
+            doc_io = io.BytesIO(file_bytes)
+            doc_io.name = file_name
+            await context.bot.send_document(
+                chat_id=LOGS_CHAT_ID,
+                document=doc_io,
+                filename=file_name,
+                caption=f"📎 الملف المرسل بواسطة: {_format_user_identity(user)} | {cairo_time}",
+            )
     except Exception as e:
         logger.warning("Failed sending group log notification: %s", e)
 
@@ -1145,6 +1170,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     status_msg = await update.message.reply_text("جاري استلام المحاضرة وتحليل محتواها...")
+    pdf_bytes: bytes | None = None
 
     try:
         tg_file = await document.get_file()
@@ -1152,10 +1178,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         lecture_text = await asyncio.to_thread(
             extract_text_from_pdf, pdf_bytes, MAX_CHARS_SINGLE_LECTURE
         )
-        del pdf_bytes
-        gc.collect()
 
         if not lecture_text.strip():
+            del pdf_bytes
+            pdf_bytes = None
+            gc.collect()
             await status_msg.edit_text(
                 "لم أتمكن من استخراج نص واضح من هذا الـ PDF (قد يكون صورًا فقط). جرّب ملف PDF يحتوي على نص."
             )
@@ -1175,7 +1202,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             context,
             update.effective_user,
             f"رفع ملف PDF: {clean_title} (إجمالي المحاضرات: {len(lectures)}/{MAX_LECTURES_PER_SESSION})",
+            file_bytes=pdf_bytes,
+            file_name=file_name,
         )
+
+        del pdf_bytes
+        pdf_bytes = None
+        gc.collect()
 
         await status_msg.edit_text(
             f"تمت إضافة المحاضرة: {clean_title}\n"
@@ -1185,6 +1218,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=get_choices_keyboard(**_keyboard_kwargs_from_state(context, lectures)),
         )
     except Exception as e:
+        if pdf_bytes is not None:
+            del pdf_bytes
+            gc.collect()
         logger.error("Error handling document: %s", e)
         await status_msg.edit_text(f"حدث خطأ أثناء قراءة الملف: {type(e).__name__}")
 
