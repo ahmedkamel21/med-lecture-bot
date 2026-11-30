@@ -31,8 +31,22 @@ logger = logging.getLogger(__name__)
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
-_admin_id_raw = os.environ.get("ADMIN_CHAT_ID", "").strip()
-ADMIN_CHAT_ID: int | None = int(_admin_id_raw) if _admin_id_raw.isdigit() else None
+
+def _parse_optional_int_env(var_name: str) -> int | None:
+    raw = os.environ.get(var_name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Invalid integer in environment variable %s: %s", var_name, raw)
+        return None
+
+
+# حسابك الشخصي كأدمن لاستثناء استخدامك من الإشعارات المزعجة
+ADMIN_CHAT_ID: int | None = _parse_optional_int_env("ADMIN_CHAT_ID")
+# Chat ID الخاص بالجروب (@MedHighYieldBot Chat) لاستقبال تنبيهات استخدام الآخرين فقط
+LOGS_CHAT_ID: int | None = _parse_optional_int_env("LOGS_CHAT_ID")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -86,10 +100,10 @@ def _format_user_identity(user: User | None) -> str:
 async def notify_admin_usage(
     context: ContextTypes.DEFAULT_TYPE, user: User | None, event_details: str
 ) -> None:
-    """يرسل إشعارًا خاصًا إلى الأدمن فقط عند استخدام البوت بواسطة مستخدم آخر."""
-    if not ADMIN_CHAT_ID or not user:
+    """يرسل تنبيه الاستخدام إلى الجروب المحدد (LOGS_CHAT_ID) فقط عندما يكون المستخدم غير الأدمن (ADMIN_CHAT_ID)."""
+    if not LOGS_CHAT_ID or not user:
         return
-    if user.id == ADMIN_CHAT_ID:
+    if ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID:
         return
 
     msg = (
@@ -98,9 +112,9 @@ async def notify_admin_usage(
         f"📌 النشاط: {event_details}"
     )
     try:
-        await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=msg)
+        await context.bot.send_message(chat_id=LOGS_CHAT_ID, text=msg)
     except Exception as e:
-        logger.warning("Failed sending admin notification: %s", e)
+        logger.warning("Failed sending group log notification: %s", e)
 
 
 async def generate_with_retry(
