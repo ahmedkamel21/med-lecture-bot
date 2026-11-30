@@ -12,7 +12,7 @@ from google import genai
 from google.genai import types
 from pypdf import PdfReader
 import requests
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+
+_admin_id_raw = os.environ.get("ADMIN_CHAT_ID", "").strip()
+ADMIN_CHAT_ID: int | None = int(_admin_id_raw) if _admin_id_raw.isdigit() else None
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -70,6 +73,34 @@ CRITICAL FORMATTING RULE:
 Do NOT use asterisks (* or **), markdown headers (#, ##, ###), horizontal rules (---), or markdown table pipes (| :--- |).
 Use plain text with clear line breaks, numbered items, or simple dashes (- ) only where helpful so the text is clean and easy to read.
 """
+
+
+def _format_user_identity(user: User | None) -> str:
+    if not user:
+        return "مستخدم غير معروف"
+    full_name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "بدون اسم"
+    username_str = f"@{user.username}" if user.username else "لا يوجد يوزرنيم"
+    return f"{full_name} ({username_str}) | ID: {user.id}"
+
+
+async def notify_admin_usage(
+    context: ContextTypes.DEFAULT_TYPE, user: User | None, event_details: str
+) -> None:
+    """يرسل إشعارًا خاصًا إلى الأدمن فقط عند استخدام البوت بواسطة مستخدم آخر."""
+    if not ADMIN_CHAT_ID or not user:
+        return
+    if user.id == ADMIN_CHAT_ID:
+        return
+
+    msg = (
+        "🔔 تنبيه استخدام جديد للبوت\n"
+        f"👤 المستخدم: {_format_user_identity(user)}\n"
+        f"📌 النشاط: {event_details}"
+    )
+    try:
+        await context.bot.send_message(chat_id=ADMIN_CHAT_ID, text=msg)
+    except Exception as e:
+        logger.warning("Failed sending admin notification: %s", e)
 
 
 async def generate_with_retry(
@@ -1068,6 +1099,7 @@ def _keyboard_kwargs_from_state(
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await notify_admin_usage(context, update.effective_user, "بدأ البوت (/start)")
     lectures = get_session_lectures(context)
     welcome_text = (
         "أهلًا بك في بوت مذاكرة الطب (High-Yield - English Exams)\n\n"
@@ -1124,6 +1156,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         lectures.append({"title": clean_title, "text": lecture_text})
         context.user_data.pop("active_lecture_idx", None)
         reset_generated_session_artifacts(context)
+
+        await notify_admin_usage(
+            context,
+            update.effective_user,
+            f"رفع ملف PDF: {clean_title} (إجمالي المحاضرات: {len(lectures)}/{MAX_LECTURES_PER_SESSION})",
+        )
 
         await status_msg.edit_text(
             f"تمت إضافة المحاضرة: {clean_title}\n"
@@ -1272,6 +1310,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_text("لا توجد أسئلة MCQ محفوظة حاليًا. اضغط على MCQ Poll أو MCQ Traps أولًا.")
             return
 
+        await notify_admin_usage(context, query.from_user, f"تصدير PDF أسئلة MCQ (الكل) - {session_label}")
         pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF للأسئلة الكاملة مع هايلايتر...")
         try:
             pdf_bytes = await asyncio.to_thread(
@@ -1299,6 +1338,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_text("لا توجد أسئلة إضافية محفوظة حاليًا. اضغط على زر المزيد من الأسئلة أولًا.")
             return
 
+        await notify_admin_usage(context, query.from_user, f"تصدير PDF أسئلة المزيد - {session_label}")
         pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF لأسئلة المزيد فقط مع هايلايتر...")
         try:
             pdf_bytes = await asyncio.to_thread(
@@ -1332,6 +1372,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
             return
 
+        await notify_admin_usage(context, query.from_user, f"تصدير PDF {suffix} - {session_label}")
         pdf_wait = await query.message.reply_text(f"جاري تجهيز ملف الـ PDF لأسئلة {suffix} مع هايلايتر...")
         try:
             pdf_bytes = await asyncio.to_thread(
@@ -1359,6 +1400,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_text("لا يوجد ملخص محفوظ حاليًا. اضغط على Summary (PDF) أولًا.")
             return
 
+        await notify_admin_usage(context, query.from_user, f"تحميل Summary PDF - {session_label}")
         pdf_io = io.BytesIO(summary_pdf_bytes)
         pdf_io.name = f"{session_label}_Summary.pdf"
         await query.message.reply_document(
@@ -1389,6 +1431,23 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     combined_text = build_combined_lecture_text(target_lectures)
     num_lectures = len(target_lectures)
     scope_desc = session_label if num_lectures == 1 else f"{num_lectures} محاضرات مجمعة"
+
+    mode_ar_names = {
+        "mcq": "MCQ Poll",
+        "traps": "MCQ Traps",
+        "links": "Cross-Links",
+        "saq": "SAQ",
+        "mix": "Mix",
+        "summary": "Summary PDF",
+        "anki": "Anki (.txt)",
+    }
+    mode_label_for_admin = mode_ar_names.get(mode, mode)
+    more_prefix = "المزيد من " if is_more else ""
+    await notify_admin_usage(
+        context,
+        query.from_user,
+        f"طلب توليد ({more_prefix}{mode_label_for_admin}) على [{scope_desc}]",
+    )
 
     if is_more:
         wait_msg = await query.message.reply_text(
