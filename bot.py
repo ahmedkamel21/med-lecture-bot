@@ -797,7 +797,7 @@ def build_mcq_json_prompt(
 - Special Focus (Cross-Lecture Links & Comparisons ONLY): Every single question must explicitly bridge or compare TWO OR MORE of the provided lectures ({num_lectures} lectures total).
 - Focus on differential diagnoses across lectures, drug/mechanism/pathway comparisons between different lectures, overlapping clinical presentations, or cause-effect/complication/treatment links spanning multiple lectures.
 - Do NOT make isolated single-lecture trivia questions when a cross-lecture link or comparison can be tested.
-- Each question must have 4 options. Most questions should keep options short and crisp (2–6 words, <= 55 chars), while at most 1–2 questions may use slightly longer options if needed; whenever any question uses longer options, make ALL options in that same question similarly detailed/long so none stands out, and make distractors plausible traps. Do NOT use "All of the above", "None of the above", or "Both A and B".
+- Each question must have 4 short, complete options (2–6 words, <= 50 chars each). NEVER write long clauses that could be truncated. Do NOT use "All of the above", "None of the above", or "Both A and B".
 - In `explanation`, briefly state which lectures are connected, why the right answer fits, and why the closest distractor is a trap.
 """
     elif traps_mode:
@@ -805,12 +805,12 @@ def build_mcq_json_prompt(
 {multi_rule}
 - Special Focus (Pure Exam Traps, Similarities & Differences ONLY): Every question must set a deliberate medical exam trap targeting common student pitfalls from the lecture material.
 - Include a strong mix of:
-  (1) Similarities & Differences traps: what two closely related entities/drugs/conditions/mechanisms share vs. the exact feature/exception/difference that separates them in exams ("Which statement is TRUE regarding similarities/differences between X and Y?", "Which feature distinguishes X from Y?", "Which shared feature is FALSE for Y?").
+  (1) Similarities & Differences traps: what two closely related entities/drugs/conditions/mechanisms share vs. the exact feature/exception/difference that separates them.
   (2) Look-alikes & confusable terms/drugs/organisms/labs.
   (3) Directionality reversals (increase vs. decrease, elevation vs. reduction, agonist vs. antagonist, induction vs. inhibition) and critical exceptions.
-- FLEXIBLE OPTION COUNT (3 to 5 options): You do NOT have to use 4 options for every trap question; vary naturally between 3, 4, or 5 options depending on what best sets the trap.
-- NATURAL LENGTH & MATCHED TRAP OPTIONS: Keep most trap questions' options concise (<= 55 chars), while allowing 1–2 questions in the set to have longer options when genuinely needed—AND whenever a question uses longer options, make ALL options within that same question similarly long and plausible so the correct answer is never given away by length alone.
-- COMBINATION / ALL-OF-ABOVE OPTIONS ALLOWED IN TRAPS MODE ONLY: You may include options such as "Both A and B", "Both 1 and 2", "All of the above", or "None of the above" (written as clean standalone text without letter references that break after shuffling—e.g., use clear descriptive/combined phrasing or "All listed items" / "None of the above" / "Both mechanisms" so it stays accurate even when options are shuffled!). Vary whether a combined option is the true answer or a deliberate trap.
+- SHORT & COMPLETE OPTIONS ONLY (CRITICAL): Every single option MUST be short, crisp, and complete on its own (ideally 2–6 words, STRICTLY <= 50 characters). NEVER write long sentences or clauses in options that get cut off!
+- OPTION COUNT DISTRIBUTION: Most questions (around 65–75%) should have 4 options, while the rest vary naturally between 3 and 5 options so questions are NOT all 3 options.
+- COMBINATION / ALL-OF-ABOVE / NONE OPTIONS IN TRAPS MODE: You may use short options such as "A, B, or C only", "All of these", or "None of these" when appropriate—ONLY when the order/lettering matches the exact final `options` list and `correct_option_id` accurately points to the true answer! Prefer clean standalone options or exact matching labels so there is zero mismatch.
 - In `explanation`, clearly state: (a) the trap or similarity/difference point, (b) why the correct answer is right, and (c) why the closest distractor/trap is wrong.
 """
     else:
@@ -818,7 +818,7 @@ def build_mcq_json_prompt(
 {multi_rule}
 - Special Focus (Balanced High-Yield Exam Mastery): Balance questions across (1) concise clinical vignettes testing diagnosis, next step, or underlying etiology, (2) core mechanisms and pathophysiology/pharmacology principles, and (3) high-yield adverse effects, contraindications, key distinctions, and exam-tested exceptions.
 - Avoid dry definition-recitation questions and low-yield trivia; make each question test genuine exam reasoning.
-- Each question must have 4 options. Keep the vast majority of questions' options short and crisp (ideally 2–6 words, <= 55 chars) with plausible, tempting distractors (opposite effects, close look-alikes, common pitfalls). Allow at most 1–2 questions in the batch to use longer options if genuinely needed, and if any question has longer options, make ALL 4 options in that question similarly long and tricky so none gives away the answer. Do NOT use "All of the above", "None of the above", or "Both A and B".
+- Each question must have 4 short, complete options (2–6 words, STRICTLY <= 50 chars each) with plausible, tempting distractors. NEVER write long options that get cut off. Do NOT use "All of the above", "None of the above", or "Both A and B".
 - In `explanation`, briefly state why the correct option is right and why the main distractor is wrong.
 """
 
@@ -832,7 +832,7 @@ Strict count rules:
 - Write ALL questions, options, and explanations strictly in English.
 {focus_rules}
 {avoid_block}
-- Question stem must be <= 260 characters.
+- Question stem must be concise and <= 220 characters.
 - Keep `explanation` concise (1–2 short sentences max).
 - Set `correct_option_id` as a valid 0-based index within the question's `options` array, and distribute correct answers evenly across available option positions (do NOT place all correct answers at index 0).
 - Do NOT use asterisks (*) in any field.
@@ -842,7 +842,7 @@ Return valid JSON only in this exact structure:
   "questions": [
     {{
       "question": "Concise English clinical vignette or high-yield question",
-      "options": ["Option 1", "Option 2", "Option 3"],
+      "options": ["Short opt 1", "Short opt 2", "Short opt 3", "Short opt 4"],
       "correct_option_id": 1,
       "explanation": "Concise high-yield explanation in English"
     }}
@@ -892,7 +892,7 @@ For each numbered question:
 Follow this exact two-part structure so the student can test themselves cleanly:
 
 Part 1: High-Yield MCQs (Clinical Vignettes & Exam Traps)
-- List numbered MCQs with 4 choices (A, B, C, D). Keep most choices short and crisp (2–6 words, <= 55 chars) with plausible, tempting distractors; allow at most 1–2 questions to use longer choices, and when any question uses longer choices, make ALL 4 choices in that question similarly long and tricky so none gives away the answer. Do NOT use "All of the above", "None of the above", or "Both A and B".
+- List numbered MCQs with 4 short, complete choices (A, B, C, D; 2–6 words, <= 50 chars each) with plausible, tempting distractors. Do NOT use "All of the above", "None of the above", or "Both A and B".
 - Do NOT put the answer right below each MCQ; instead, list all MCQ answers and concise 1–2 sentence explanations together right under "MCQ Answer Key & Explanations" at the end of Part 1.
 
 Part 2: High-Yield SAQs & Comparisons
@@ -1144,8 +1144,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "أهلًا بك في بوت مذاكرة الطب (High-Yield - English Exams)\n\n"
         f"1. أرسل ملف محاضرة بصيغة PDF (ويمكنك تجميع حتى {MAX_LECTURES_PER_SESSION} محاضرات في الجلسة).\n"
         "2. اختر من الأزرار لتوليد محتوى لمحاضرة محددة أو مجمّع على الكل:\n"
-        "   - MCQ Poll (اختيارات قصيرة وفخاخ مغرية بحد أدنى 30 سؤال + تصدير PDF مع هايلايتر)\n"
-        "   - MCQ Traps (فخاخ الامتحان، المتشابهات والاختلافات، 3–5 اختيارات وخيارات مجمّعة ذكية)\n"
+        "   - MCQ Poll (اختيارات قصيرة ومكتملة بحد أدنى 30 سؤال + تصدير PDF مع هايلايتر)\n"
+        "   - MCQ Traps (فخاخ الامتحان، المتشابهات والاختلافات، اختيارات قصيرة ومكتملة وخيارات مجمّعة)\n"
         "   - Cross-Links (يظهر عند وجود أكتر من محاضرة لربط ومقارنة المحاضرات)\n"
         "   - SAQ (أسئلة قصيرة مركزة على الآليات والمقارنات + إجابات نموذجية + تصدير PDF مع هايلايتر)\n"
         "   - Mix (مزيج منظم MCQ + SAQ مع إجابات مفصولة لاختبار نفسك + تصدير PDF مع هايلايتر)\n"
@@ -1232,6 +1232,11 @@ async def send_long_text(chat, text: str) -> None:
         await chat.send_message(cleaned[i : i + chunk_size])
 
 
+def _has_letter_combo_option(opts: list[str]) -> bool:
+    pattern = re.compile(r"\b(?:[a-e]\s*(?:,|and|or|/)\s*[a-e]|all of these|none of these)\b", re.I)
+    return any(pattern.search(o) for o in opts)
+
+
 def parse_mcq_json(raw_text: str, allow_variable_options: bool = False) -> list[dict]:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
@@ -1244,39 +1249,65 @@ def parse_mcq_json(raw_text: str, allow_variable_options: bool = False) -> list[
     if not isinstance(items, list):
         return []
 
-    max_opt_len = 85 if allow_variable_options else 80
-    max_opts_count = 6 if allow_variable_options else 4
+    max_opt_len = 65 if allow_variable_options else 58
+    max_opts_count = 5 if allow_variable_options else 4
 
     valid_items = []
     for item in items:
         if not isinstance(item, dict):
             continue
-        q = clean_plain_text(str(item.get("question", "")))[:280]
-        opts = [
-            clean_plain_text(str(o))[:max_opt_len]
+        q = clean_plain_text(str(item.get("question", "")))[:240]
+        raw_opts = [
+            clean_plain_text(str(o))
             for o in (item.get("options") or [])
             if clean_plain_text(str(o))
         ][:max_opts_count]
         correct_id = item.get("correct_option_id", 0)
         exp = clean_plain_text(str(item.get("explanation", "")))
 
-        if q and len(opts) >= 2 and isinstance(correct_id, int) and 0 <= correct_id < len(opts):
-            # خلط الاختيارات عشوائيًا لكل سؤال مع تتبّع الموقع الجديد للإجابة الصحيحة لمنع تمركزها في A
-            indexed_opts = list(enumerate(opts))
-            random.shuffle(indexed_opts)
-            shuffled_opts = [opt_text for _, opt_text in indexed_opts]
-            new_correct_id = next(
-                new_i for new_i, (orig_i, _) in enumerate(indexed_opts) if orig_i == correct_id
-            )
+        if not (q and len(raw_opts) >= 2 and isinstance(correct_id, int) and 0 <= correct_id < len(raw_opts)):
+            continue
 
+        # استبعاد أي اختيار طويل يُحتمل أن يُقص في تيليجرام بدل قصه في منتصف الكلمة
+        if any(len(o) > max_opt_len for o in raw_opts):
+            continue
+
+        if _has_letter_combo_option(raw_opts):
+            # في الخيارات التي تعتمد على حروف A/B/C نضبط الترتيب بشكل متسق مع الحروف الظاهرة
+            letters = [chr(65 + i) for i in range(len(raw_opts))]
+            final_opts = []
+            for idx_o, opt_txt in enumerate(raw_opts):
+                low_o = opt_txt.lower()
+                if "a, b, or c only" in low_o:
+                    avail = [l for l in letters[:3] if l != letters[idx_o]]
+                    final_opts.append(f"{', '.join(avail[:2])} only" if len(avail) >= 2 else opt_txt)
+                else:
+                    final_opts.append(opt_txt)
             valid_items.append(
                 {
                     "question": q,
-                    "options": shuffled_opts,
-                    "correct_option_id": new_correct_id,
+                    "options": final_opts,
+                    "correct_option_id": correct_id,
                     "explanation": exp,
                 }
             )
+            continue
+
+        indexed_opts = list(enumerate(raw_opts))
+        random.shuffle(indexed_opts)
+        shuffled_opts = [opt_text for _, opt_text in indexed_opts]
+        new_correct_id = next(
+            new_i for new_i, (orig_i, _) in enumerate(indexed_opts) if orig_i == correct_id
+        )
+
+        valid_items.append(
+            {
+                "question": q,
+                "options": shuffled_opts,
+                "correct_option_id": new_correct_id,
+                "explanation": exp,
+            }
+        )
     return valid_items
 
 
