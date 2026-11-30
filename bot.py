@@ -52,6 +52,11 @@ FONT_URL = (
 )
 FONT_LOCAL_PATH = "/tmp/Amiri-Regular.ttf"
 
+# ألوان هايلايتر أوضح ومريحة للقراءة
+HL_YELLOW = (255, 232, 95)
+HL_GREEN = (185, 240, 195)
+HL_CYAN = (175, 228, 250)
+
 MEDICAL_HIGH_YIELD_SYSTEM_PROMPT = """
 You are a high-yield medical exam tutor helping a medical student study efficiently for English medical exams.
 Golden Rule: Focus heavily on high-yield exam topics ("what gets tested"):
@@ -230,6 +235,12 @@ def _create_base_pdf() -> tuple[FPDF, str, float]:
     return pdf, font_family, usable_width
 
 
+def _encode_for_font(font_family: str, txt: str) -> str:
+    if font_family == "Helvetica":
+        return txt.encode("latin-1", errors="replace").decode("latin-1")
+    return txt
+
+
 def _write_pdf_block(
     pdf: FPDF,
     font_family: str,
@@ -242,10 +253,56 @@ def _write_pdf_block(
     safe_txt = sanitize_pdf_text(txt)
     if not safe_txt:
         return
-    if font_family == "Helvetica":
-        safe_txt = safe_txt.encode("latin-1", errors="replace").decode("latin-1")
+    safe_txt = _encode_for_font(font_family, safe_txt)
     pdf.set_x(pdf.l_margin)
     pdf.set_font(font_family, size=font_size)
+    pdf.multi_cell(usable_width, line_h, text=safe_txt)
+    if space_after > 0:
+        pdf.ln(space_after)
+
+
+def _write_highlighted_line_pdf(
+    pdf: FPDF,
+    font_family: str,
+    usable_width: float,
+    txt: str,
+    font_size: int = 12,
+    line_h: float = 6.8,
+    space_after: float = 2.2,
+    highlight_rgb: tuple[int, int, int] = HL_YELLOW,
+) -> None:
+    """يرسم شريط هايلايتر ملون خلف السطر مع الحفاظ على وضوح النص وحساب ارتفاع الصفحة بدقة."""
+    safe_txt = _encode_for_font(font_family, sanitize_pdf_text(txt))
+    if not safe_txt:
+        return
+
+    pdf.set_font(font_family, size=font_size)
+    words = safe_txt.split(" ")
+    lines_needed = 1
+    current_line_w = 0.0
+    space_w = pdf.get_string_width(" ")
+
+    for w in words:
+        w_width = pdf.get_string_width(w)
+        if current_line_w == 0:
+            current_line_w = w_width
+        elif current_line_w + space_w + w_width <= usable_width:
+            current_line_w += space_w + w_width
+        else:
+            lines_needed += 1
+            current_line_w = w_width
+
+    block_h = max(line_h, lines_needed * line_h)
+    bottom_limit = pdf.h - pdf.b_margin
+    if pdf.get_y() + block_h > bottom_limit:
+        pdf.add_page()
+        pdf.set_font(font_family, size=font_size)
+
+    y_start = pdf.get_y()
+    pdf.set_fill_color(*highlight_rgb)
+    pdf.rect(x=pdf.l_margin - 0.8, y=y_start - 0.4, w=usable_width + 1.6, h=block_h + 0.8, style="F")
+
+    pdf.set_xy(pdf.l_margin, y_start)
     pdf.multi_cell(usable_width, line_h, text=safe_txt)
     if space_after > 0:
         pdf.ln(space_after)
@@ -269,14 +326,15 @@ def generate_mcq_pdf_bytes(session_label: str, mcq_items: list[dict], heading_pr
 
     safe_label = sanitize_pdf_text(session_label) or "Lectures"
     safe_prefix = sanitize_pdf_text(heading_prefix) or "High-Yield MCQ"
-    _write_pdf_block(
+    _write_highlighted_line_pdf(
         pdf,
         font_family,
         usable_width,
         f"{safe_prefix} ({len(mcq_items)} Questions) - {safe_label}",
-        font_size=16,
-        line_h=8.5,
-        space_after=5.0,
+        font_size=15,
+        line_h=8.0,
+        space_after=4.5,
+        highlight_rgb=HL_YELLOW,
     )
 
     for idx, item in enumerate(mcq_items, start=1):
@@ -315,18 +373,19 @@ def generate_mcq_pdf_bytes(session_label: str, mcq_items: list[dict], heading_pr
                 correct_letter = "A"
                 correct_label = ""
 
-            _write_pdf_block(
+            _write_highlighted_line_pdf(
                 pdf,
                 font_family,
                 usable_width,
                 f"Correct Answer: ({correct_letter}) {correct_label}",
                 font_size=12,
                 line_h=6.8,
-                space_after=1.5,
+                space_after=1.8,
+                highlight_rgb=HL_GREEN,
             )
 
             if explanation:
-                _write_pdf_block(
+                _write_highlighted_line_pdf(
                     pdf,
                     font_family,
                     usable_width,
@@ -334,6 +393,7 @@ def generate_mcq_pdf_bytes(session_label: str, mcq_items: list[dict], heading_pr
                     font_size=12,
                     line_h=6.8,
                     space_after=5.0,
+                    highlight_rgb=HL_CYAN,
                 )
             else:
                 pdf.ln(3.5)
@@ -344,49 +404,161 @@ def generate_mcq_pdf_bytes(session_label: str, mcq_items: list[dict], heading_pr
     return _output_pdf_bytes(pdf)
 
 
+def generate_summary_pdf_bytes(session_label: str, body_text: str) -> bytes:
+    """ينشئ ملف PDF للملخص مع هايلايتر ملون للعناوين والنقاط المحورية."""
+    pdf, font_family, usable_width = _create_base_pdf()
+
+    safe_label = sanitize_pdf_text(session_label) or "Lectures"
+    _write_highlighted_line_pdf(
+        pdf,
+        font_family,
+        usable_width,
+        f"High-Yield Exam Summary - {safe_label}",
+        font_size=15,
+        line_h=8.0,
+        space_after=4.5,
+        highlight_rgb=HL_YELLOW,
+    )
+
+    cleaned_body = clean_plain_text(body_text)
+    paragraphs = [p.strip() for p in cleaned_body.split("\n") if p.strip()]
+
+    green_markers = ("first-line:", "drug of choice:", "hallmark:", "key:")
+    cyan_markers = ("high-yield:", "trap:", "pitfall:", "mechanism:", "exception:", "clinical clue:")
+
+    for para in paragraphs:
+        low = para.lower()
+        is_section_heading = (
+            len(para) <= 85
+            and not para.endswith((".", "?", "!", ":", ";"))
+            and (
+                para.istitle()
+                or para.isupper()
+                or re.match(r"^(\d+[\).\s]|Part\s+\d+|Section\s+\d+)", para, re.I)
+            )
+        )
+        is_green_line = any(low.startswith(m) or f" {m}" in low for m in green_markers)
+        is_cyan_line = any(low.startswith(m) or f" {m}" in low for m in cyan_markers)
+
+        if is_section_heading:
+            pdf.ln(2.0)
+            _write_highlighted_line_pdf(
+                pdf,
+                font_family,
+                usable_width,
+                para,
+                font_size=13.5,
+                line_h=7.4,
+                space_after=2.2,
+                highlight_rgb=HL_YELLOW,
+            )
+        elif is_green_line:
+            _write_highlighted_line_pdf(
+                pdf,
+                font_family,
+                usable_width,
+                para,
+                font_size=12.5,
+                line_h=6.9,
+                space_after=2.2,
+                highlight_rgb=HL_GREEN,
+            )
+        elif is_cyan_line:
+            _write_highlighted_line_pdf(
+                pdf,
+                font_family,
+                usable_width,
+                para,
+                font_size=12.5,
+                line_h=6.9,
+                space_after=2.2,
+                highlight_rgb=HL_CYAN,
+            )
+        else:
+            _write_pdf_block(
+                pdf,
+                font_family,
+                usable_width,
+                para,
+                font_size=12.5,
+                line_h=7.0,
+                space_after=2.2,
+            )
+
+    return _output_pdf_bytes(pdf)
+
+
 def generate_text_document_pdf_bytes(doc_title: str, session_label: str, body_text: str) -> bytes:
-    """ينشئ ملف PDF منسق بخط كبير إلى متوسط وخالٍ من النجوم للملخصات أو SAQ أو Mix."""
+    """ينشئ ملف PDF منسق مع هايلايتر للعناوين والإجابات النموذجية أو الشروحات لـ SAQ وMix."""
     pdf, font_family, usable_width = _create_base_pdf()
 
     safe_title = sanitize_pdf_text(doc_title) or "High-Yield Document"
     safe_label = sanitize_pdf_text(session_label) or "Lectures"
-    _write_pdf_block(
+    _write_highlighted_line_pdf(
         pdf,
         font_family,
         usable_width,
         f"{safe_title} - {safe_label}",
-        font_size=16,
-        line_h=8.5,
-        space_after=5.0,
+        font_size=15,
+        line_h=8.0,
+        space_after=4.5,
+        highlight_rgb=HL_YELLOW,
     )
 
     cleaned_body = clean_plain_text(body_text)
     paragraphs = [p.strip() for p in cleaned_body.split("\n") if p.strip()]
 
     for para in paragraphs:
+        low = para.lower()
         is_heading = (
-            len(para) <= 90
+            len(para) <= 95
             and not para.endswith((".", "?", "!", ":", ";"))
             and (
                 para.istitle()
                 or para.isupper()
                 or re.match(
-                    r"^(\d+[\).\s]|Q\d+[:.)\s]|Question\s*\d+|Part\s+\d+|Section\s+\d+|High-Yield)",
+                    r"^(\d+[\).\s]|Part\s+\d+|Section\s+\d+|MCQ Answer Key|SAQ Model Answers)",
                     para,
                     re.I,
                 )
             )
         )
+        is_answer_line = low.startswith(("answer:", "model answer:", "correct answer:", "key points:"))
+        is_explanation_line = low.startswith(("explanation:", "note:", "trap:", "high-yield pearl:"))
+
         if is_heading:
             pdf.ln(2.0)
-            _write_pdf_block(
+            _write_highlighted_line_pdf(
                 pdf,
                 font_family,
                 usable_width,
                 para,
-                font_size=14,
-                line_h=7.8,
+                font_size=13.5,
+                line_h=7.4,
+                space_after=2.2,
+                highlight_rgb=HL_YELLOW,
+            )
+        elif is_answer_line:
+            _write_highlighted_line_pdf(
+                pdf,
+                font_family,
+                usable_width,
+                para,
+                font_size=12.5,
+                line_h=6.9,
                 space_after=2.0,
+                highlight_rgb=HL_GREEN,
+            )
+        elif is_explanation_line:
+            _write_highlighted_line_pdf(
+                pdf,
+                font_family,
+                usable_width,
+                para,
+                font_size=12.5,
+                line_h=6.9,
+                space_after=2.2,
+                highlight_rgb=HL_CYAN,
             )
         else:
             _write_pdf_block(
@@ -545,7 +717,7 @@ def build_mcq_json_prompt(
     min_q = 15 if is_more else 30
     count_rule = f"- Minimum is {min_q} questions; NEVER output fewer than {min_q} questions."
     multi_rule = (
-        f"- You are given {num_lectures} lectures in this study session: distribute questions across ALL lectures AND include cross-lecture integration/comparison questions."
+        f"- You are given {num_lectures} lectures in this study session: distribute questions evenly across ALL lectures AND include cross-lecture integration/comparison questions."
         if num_lectures > 1
         else "- Focus on the high-yield exam points in this single selected lecture."
     )
@@ -568,8 +740,9 @@ def build_mcq_json_prompt(
     else:
         focus_rules = f"""
 {multi_rule}
-- Prioritize clinical vignettes, mechanisms, key distinctions, contraindications, adverse effects, and classic exam traps; avoid trivial details.
-- In `explanation`, provide a concise, high-yield explanation in English.
+- Special Focus (Balanced High-Yield Exam Mastery): Balance questions across (1) concise clinical vignettes testing diagnosis, next step, or underlying etiology, (2) core mechanisms and pathophysiology/pharmacology principles, and (3) high-yield adverse effects, contraindications, key distinctions, and exam-tested exceptions.
+- Avoid dry definition-recitation questions and low-yield trivia; make each question test genuine exam reasoning.
+- In `explanation`, state concisely why the correct option is right and briefly note why the main distractor does not fit.
 """
 
     avoid_block = build_avoid_duplicates_block(seen_questions or [])
@@ -627,9 +800,12 @@ def build_mode_prompt(
 
     if mode == "saq":
         task_instruction = f"""
-{multi_note}{more_count_note}Generate high-yield Short Answer Questions (SAQs) in English based on the most testable points in the provided material.
-- Focus on mechanisms, comparisons, clinical reasoning, and key distinctions.
-- Provide a concise model answer in English right after each question.
+{multi_note}{more_count_note}Generate high-yield Short Answer Questions (SAQs) in English focused on exam-critical reasoning rather than rote definitions.
+For each numbered question:
+- Target core mechanisms/pathways, direct high-yield comparisons/contrasts, or clinical/diagnostic reasoning.
+- Write the question clearly on its own line.
+- Immediately below it, write a concise, structured model answer starting with "Model Answer:" (keep it crisp and focused on key exam points).
+- Optionally add a single short line starting with "High-Yield Pearl:" when there is a key distinction or trap.
 - Do NOT use asterisks (*), markdown headers (#), or markdown tables.
 {avoid_block}
 """
@@ -651,17 +827,28 @@ Part 2: High-Yield SAQs & Comparisons
 """
     elif mode == "summary":
         task_instruction = f"""
-{multi_note}Create a well-structured, high-yield English medical exam review summary of the provided material.
-- Organize with clear section titles and short, readable paragraphs or dash points (- ).
-- Highlight key mechanisms, comparisons, exceptions, and clinical/exam correlations. Remove fluff.
+{multi_note}Create a crisp, high-yield English medical exam review sheet designed for rapid pre-exam revision.
+Use these clear sections (include cross-lecture comparisons when multiple lectures are provided):
+
+Core Mechanisms & High-Yield Concepts
+Clinical Clues & Hallmark Presentations
+Key Comparisons & Differentials
+High-Yield Traps & Exceptions
+
+Formatting rules:
+- Use concise bullet points starting with "- " rather than long prose paragraphs.
+- On major exam takeaways, use clear prefix tags such as "Key:", "High-Yield:", "Trap:", or "First-Line:" so key points stand out cleanly.
 - Do NOT use asterisks (*), markdown headers (#), or markdown tables.
 """
     elif mode == "anki":
         task_instruction = f"""
-{multi_note}Create high-yield English Anki flashcards for medical exam review, one card per line, with NO numbering, NO headings, NO intro/outro text, and NO asterisks (*).
-Each line must have ONLY two parts separated by a single TAB character:
-Front (question, clinical vignette, or key exam concept in English)<TAB>Back (concise accurate answer + key exam differentiator in English)
-Do not put extra tabs inside the front or back text. Focus strictly on high-yield testable points.
+{multi_note}Create atomic, high-yield English Anki flashcards for rapid spaced-repetition medical exam review.
+Strict formatting rules:
+- One flashcard per line; NO numbering, NO bullet dashes, NO headings, NO intro/outro text, and NO asterisks (*).
+- Each line must have ONLY two parts separated by a single TAB character:
+Front (concise question, clinical vignette clue, or focused comparison prompt in English)<TAB>Back (direct high-yield answer first + brief key differentiator or trap in English)
+- Keep both Front and Back concise and scannable (avoid multi-sentence walls of text; never put extra tabs inside Front or Back).
+- Prioritize high-yield mechanisms, clinical clues, adverse effects/contraindications, and key differentiators.
 """
     else:
         task_instruction = f"{multi_note}Summarize the high-yield exam points in English without asterisks."
@@ -879,13 +1066,13 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "أهلًا بك في بوت مذاكرة الطب (High-Yield - English Exams)\n\n"
         f"1. أرسل ملف محاضرة بصيغة PDF (ويمكنك تجميع حتى {MAX_LECTURES_PER_SESSION} محاضرات في الجلسة).\n"
         "2. اختر من الأزرار لتوليد محتوى لمحاضرة محددة أو مجمّع على الكل:\n"
-        "   - MCQ Poll (أسئلة تفاعلية كـ Poll بحد أدنى 30 سؤال + تصدير PDF بخط واضح)\n"
+        "   - MCQ Poll (أسئلة تفاعلية كـ Poll بحد أدنى 30 سؤال + تصدير PDF مع هايلايتر)\n"
         "   - MCQ Traps (أسئلة MCQ مركزة على فخاخ الامتحانات والمتشابهات والتركّات الدقيقة)\n"
         "   - Cross-Links (يظهر عند وجود أكتر من محاضرة لربط ومقارنة المحاضرات)\n"
-        "   - SAQ (أسئلة قصيرة بالإنجليزية + تصدير PDF منسق)\n"
-        "   - Mix (مزيج منظم MCQ + SAQ مع إجابات مفصولة لاختبار نفسك + تصدير PDF)\n"
-        "   - Summary (PDF) (ملخص High-Yield منسق بصيغة PDF بخط واضح)\n"
-        "   - Anki Ready (.txt) (ملف جاهز للاستيراد المباشر بفاصل Tab)\n\n"
+        "   - SAQ (أسئلة قصيرة مركزة على الآليات والمقارنات + إجابات نموذجية + تصدير PDF مع هايلايتر)\n"
+        "   - Mix (مزيج منظم MCQ + SAQ مع إجابات مفصولة لاختبار نفسك + تصدير PDF مع هايلايتر)\n"
+        "   - Summary (PDF) (ملخص مراجعة مركّز مع هايلايتر في ملف الـ PDF)\n"
+        "   - Anki Ready (.txt) (بطاقات Anki مركزة وسريعة المراجعة جاهزة للاستيراد بفاصل Tab)\n\n"
         f"{get_active_status_text(context, lectures)}"
     )
     await update.message.reply_text(
@@ -1075,7 +1262,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_text("لا توجد أسئلة MCQ محفوظة حاليًا. اضغط على MCQ Poll أو MCQ Traps أولًا.")
             return
 
-        pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF للأسئلة الكاملة بخط واضح...")
+        pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF للأسئلة الكاملة مع هايلايتر...")
         try:
             pdf_bytes = await asyncio.to_thread(
                 generate_mcq_pdf_bytes, session_label, mcq_items, "High-Yield MCQ (All)"
@@ -1102,7 +1289,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_text("لا توجد أسئلة إضافية محفوظة حاليًا. اضغط على زر المزيد من الأسئلة أولًا.")
             return
 
-        pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF لأسئلة المزيد فقط بخط واضح...")
+        pdf_wait = await query.message.reply_text("جاري تجهيز ملف الـ PDF لأسئلة المزيد فقط مع هايلايتر...")
         try:
             pdf_bytes = await asyncio.to_thread(
                 generate_mcq_pdf_bytes, session_label, more_items, "High-Yield MCQ (Additional Batch)"
@@ -1135,7 +1322,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
             return
 
-        pdf_wait = await query.message.reply_text(f"جاري تجهيز ملف الـ PDF لأسئلة {suffix} بخط واضح...")
+        pdf_wait = await query.message.reply_text(f"جاري تجهيز ملف الـ PDF لأسئلة {suffix} مع هايلايتر...")
         try:
             pdf_bytes = await asyncio.to_thread(
                 generate_text_document_pdf_bytes, doc_label, session_label, stored_text
@@ -1167,7 +1354,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.message.reply_document(
             document=pdf_io,
             filename=f"{session_label}_Summary.pdf",
-            caption=f"High-Yield Summary PDF - {session_label}.",
+            caption=f"High-Yield Summary PDF (Highlighted) - {session_label}.",
             reply_markup=get_choices_keyboard(**_keyboard_kwargs_from_state(context, lectures)),
         )
         return
@@ -1323,7 +1510,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
         if mode == "summary":
             output_text = clean_plain_text(raw_output)
             summary_pdf_bytes = await asyncio.to_thread(
-                generate_text_document_pdf_bytes, "High-Yield Summary", session_label, output_text
+                generate_summary_pdf_bytes, session_label, output_text
             )
             context.user_data["last_summary_pdf_bytes"] = summary_pdf_bytes
             pdf_io = io.BytesIO(summary_pdf_bytes)
@@ -1332,7 +1519,7 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             await query.message.reply_document(
                 document=pdf_io,
                 filename=f"{session_label}_Summary.pdf",
-                caption=f"ملخص High-Yield ({scope_desc}) بصيغة PDF بخط واضح. تحب تعمل حاجة تانية؟",
+                caption=f"ملخص High-Yield ({scope_desc}) بصيغة PDF مع هايلايتر. تحب تعمل حاجة تانية؟",
                 reply_markup=get_choices_keyboard(**_keyboard_kwargs_from_state(context, lectures)),
             )
         elif mode == "anki":
