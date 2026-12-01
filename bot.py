@@ -776,6 +776,19 @@ The student has already received the following questions in this session. Do NOT
 """
 
 
+def _strip_lecture_prefix_from_question(question_text: str) -> str:
+    """يزيل البادئات التي تشير لأرقام المحاضرات في بداية السؤال دون تغيير جوهره."""
+    cleaned = re.sub(
+        r"^(?:linking|contrasting|comparing|bridging|integrating)\s+[^,\n]{1,90}?\bin\s+lecture\s*\d+(?:\s*(?:,|and|&|to|vs\.?|versus)\s*lecture\s*\d+)+\s*,\s*",
+        "",
+        question_text.strip(),
+        flags=re.I,
+    )
+    if cleaned and cleaned[0].islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned.strip()
+
+
 def build_mcq_json_prompt(
     combined_text: str,
     num_lectures: int,
@@ -794,11 +807,10 @@ def build_mcq_json_prompt(
 
     if cross_links_mode and num_lectures > 1:
         focus_rules = f"""
-- Special Focus (Cross-Lecture Links & Comparisons ONLY): Every single question must explicitly bridge or compare TWO OR MORE of the provided lectures ({num_lectures} lectures total).
-- Focus on differential diagnoses across lectures, drug/mechanism/pathway comparisons between different lectures, overlapping clinical presentations, or cause-effect/complication/treatment links spanning multiple lectures.
-- Do NOT make isolated single-lecture trivia questions when a cross-lecture link or comparison can be tested.
+- Special Focus (Cross-Lecture Links & Comparisons ONLY): Every single question must bridge or compare concepts/mechanisms/organisms/drugs/conditions/clinical features across the provided material.
+- Do NOT write "Lecture 1", "Lecture 2", "in Lecture X and Lecture Y", or lecture numbers/titles in the question stem; jump straight into the clinical or comparative question naturally.
 - Each question must have 4 short, complete options (2–6 words, <= 50 chars each). NEVER write long clauses that could be truncated. Do NOT use "All of the above", "None of the above", or "Both A and B".
-- In `explanation`, briefly state which lectures are connected, why the right answer fits, and why the closest distractor is a trap.
+- In `explanation`, briefly state why the right answer fits and why the closest distractor is a trap.
 """
     elif traps_mode:
         focus_rules = f"""
@@ -1256,7 +1268,7 @@ def parse_mcq_json(raw_text: str, allow_variable_options: bool = False) -> list[
     for item in items:
         if not isinstance(item, dict):
             continue
-        q = clean_plain_text(str(item.get("question", "")))[:240]
+        q = _strip_lecture_prefix_from_question(clean_plain_text(str(item.get("question", ""))))[:240]
         raw_opts = [
             clean_plain_text(str(o))
             for o in (item.get("options") or [])
