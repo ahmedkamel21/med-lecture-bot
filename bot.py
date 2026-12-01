@@ -779,7 +779,7 @@ The student has already received the following questions in this session. Do NOT
 def _strip_lecture_prefix_from_question(question_text: str) -> str:
     """يزيل البادئات التي تشير لأرقام المحاضرات في بداية السؤال دون تغيير جوهره."""
     cleaned = re.sub(
-        r"^(?:linking|contrasting|comparing|bridging|integrating)\s+[^,\n]{1,90}?\bin\s+lecture\s*\d+(?:\s*(?:,|and|&|to|vs\.?|versus)\s*lecture\s*\d+)+\s*,\s*",
+        r"^(?:in|across|linking|contrasting|comparing|bridging|integrating)\b[^\n,]{0,110}\blecture\s*\d+[^\n,]{0,70},\s*",
         "",
         question_text.strip(),
         flags=re.I,
@@ -1240,8 +1240,28 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def send_long_text(chat, text: str) -> None:
     cleaned = clean_plain_text(text)
     chunk_size = 3800
-    for i in range(0, len(cleaned), chunk_size):
-        await chat.send_message(cleaned[i : i + chunk_size])
+    current_chunk = ""
+
+    for line in cleaned.splitlines(keepends=True):
+        if len(line) > chunk_size:
+            if current_chunk:
+                await chat.send_message(current_chunk.strip())
+                current_chunk = ""
+            for i in range(0, len(line), chunk_size):
+                piece = line[i : i + chunk_size].strip()
+                if piece:
+                    await chat.send_message(piece)
+            continue
+
+        if len(current_chunk) + len(line) > chunk_size:
+            if current_chunk.strip():
+                await chat.send_message(current_chunk.strip())
+            current_chunk = line
+        else:
+            current_chunk += line
+
+    if current_chunk.strip():
+        await chat.send_message(current_chunk.strip())
 
 
 def _has_letter_combo_option(opts: list[str]) -> bool:
@@ -1280,25 +1300,14 @@ def parse_mcq_json(raw_text: str, allow_variable_options: bool = False) -> list[
         if not (q and len(raw_opts) >= 2 and isinstance(correct_id, int) and 0 <= correct_id < len(raw_opts)):
             continue
 
-        # استبعاد أي اختيار طويل يُحتمل أن يُقص في تيليجرام بدل قصه في منتصف الكلمة
         if any(len(o) > max_opt_len for o in raw_opts):
             continue
 
         if _has_letter_combo_option(raw_opts):
-            # في الخيارات التي تعتمد على حروف A/B/C نضبط الترتيب بشكل متسق مع الحروف الظاهرة
-            letters = [chr(65 + i) for i in range(len(raw_opts))]
-            final_opts = []
-            for idx_o, opt_txt in enumerate(raw_opts):
-                low_o = opt_txt.lower()
-                if "a, b, or c only" in low_o:
-                    avail = [l for l in letters[:3] if l != letters[idx_o]]
-                    final_opts.append(f"{', '.join(avail[:2])} only" if len(avail) >= 2 else opt_txt)
-                else:
-                    final_opts.append(opt_txt)
             valid_items.append(
                 {
                     "question": q,
-                    "options": final_opts,
+                    "options": raw_opts,
                     "correct_option_id": correct_id,
                     "explanation": exp,
                 }
