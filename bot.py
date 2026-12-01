@@ -34,6 +34,7 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
+MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
 
 
 def _parse_optional_int_env(var_name: str) -> int | None:
@@ -1154,7 +1155,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     lectures = get_session_lectures(context)
     welcome_text = (
         "أهلًا بك في بوت مذاكرة الطب (High-Yield - English Exams)\n\n"
-        f"1. أرسل ملف محاضرة بصيغة PDF (ويمكنك تجميع حتى {MAX_LECTURES_PER_SESSION} محاضرات في الجلسة).\n"
+        f"1. أرسل ملف محاضرة بصيغة PDF (الحد الأقصى للتحميل في تيليجرام 20 MB، ويمكنك تجميع حتى {MAX_LECTURES_PER_SESSION} محاضرات في الجلسة).\n"
         "2. اختر من الأزرار لتوليد محتوى لمحاضرة محددة أو مجمّع على الكل:\n"
         "   - MCQ Poll (اختيارات قصيرة ومكتملة بحد أدنى 30 سؤال + تصدير PDF مع هايلايتر)\n"
         "   - MCQ Traps (فخاخ الامتحان، المتشابهات والاختلافات، اختيارات قصيرة ومكتملة وخيارات مجمّعة)\n"
@@ -1179,6 +1180,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     file_name = document.file_name or "lecture.pdf"
     if not file_name.lower().endswith(".pdf"):
         await update.message.reply_text("من فضلك أرسل ملف المحاضرة بصيغة PDF.")
+        return
+
+    if document.file_size and document.file_size > MAX_TELEGRAM_FILE_BYTES:
+        size_mb = round(document.file_size / (1024 * 1024), 1)
+        await update.message.reply_text(
+            f"حجم الملف ({size_mb} MB) أكبر من حد التحميل المسموح به في تيليجرام للبوتات (20 MB).\n"
+            "من فضلك قلل حجم الـ PDF أو اقسمه أو اضغطه بحيث يكون أقل من 20 MB وأرسله مرة أخرى."
+        )
         return
 
     status_msg = await update.message.reply_text("جاري استلام المحاضرة وتحليل محتواها...")
@@ -1234,6 +1243,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             del pdf_bytes
             gc.collect()
         logger.error("Error handling document: %s", e)
+        if "too big" in str(e).lower():
+            await status_msg.edit_text(
+                "حجم الملف أكبر من حد التحميل المسموح به في تيليجرام (20 MB). جرّب ملفًا أصغر من 20 MB."
+            )
+            return
         await status_msg.edit_text(f"حدث خطأ أثناء قراءة الملف: {type(e).__name__}")
 
 
