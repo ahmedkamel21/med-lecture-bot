@@ -80,12 +80,12 @@ HL_GREEN = (185, 240, 195)
 HL_CYAN = (175, 228, 250)
 
 MEDICAL_HIGH_YIELD_SYSTEM_PROMPT = """
-You are a high-yield medical exam tutor helping a medical student study efficiently for English medical exams.
+You are a high-yield medical exam tutor helping a medical student study efficiently for English medical exams across all medical subjects.
 Golden Rule: Focus heavily on high-yield exam topics ("what gets tested"):
-- Core mechanisms, pharmacology/pathophysiology principles, and key clinical concepts.
+- Core mechanisms, pharmacology/pathophysiology/physiology/pathology/clinical principles, and key concepts.
 - Classic clinical vignettes, distinguishing presentations, and high-yield indications/contraindications/adverse effects.
 - Crucial comparisons, differential points, and critical exceptions.
-- When multiple lectures are provided, integrate concepts across lectures, highlight key contrasts/comparisons, and test high-yield connections.
+- When multiple lectures are provided, integrate concepts across lectures, highlight key contrasts/comparisons, and test high-yield connections while strictly verifying scientific accuracy and exceptions before setting the correct answer.
 Strictly avoid trivial facts or low-yield filler details.
 Write ALL medical content, questions, choices, answers, summaries, explanations, and Anki cards strictly in clear, readable English.
 CRITICAL FORMATTING RULE:
@@ -808,8 +808,9 @@ def build_mcq_json_prompt(
 
     if cross_links_mode and num_lectures > 1:
         focus_rules = f"""
-- Special Focus (Cross-Lecture Links & Comparisons ONLY): Every single question must bridge or compare concepts/mechanisms/organisms/drugs/conditions/clinical features across the provided material.
+- Special Focus (Cross-Lecture Links & Comparisons ONLY): Every single question must bridge or compare concepts/mechanisms/drugs/pathways/conditions/clinical features across the provided material.
 - Do NOT write "Lecture 1", "Lecture 2", "in Lecture X and Lecture Y", or lecture numbers/titles in the question stem; jump straight into the clinical or comparative question naturally.
+- STRICT SCIENTIFIC ACCURACY & EXCEPTIONS CHECK: Before finalizing any comparative or integrated question and its `correct_option_id`, verify that the answer is strictly accurate across every entity mentioned and does NOT generalize a common rule where a known chemical, structural, pharmacological, physiological, or clinical exception applies. If a specific sub-property or composition differs among compared items, frame the question or options so the answer is 100% scientifically sound.
 - Each question must have 4 short, complete options (2–6 words, <= 50 chars each). NEVER write long clauses that could be truncated. Do NOT use "All of the above", "None of the above", or "Both A and B".
 - In `explanation`, briefly state why the right answer fits and why the closest distractor is a trap.
 """
@@ -819,8 +820,9 @@ def build_mcq_json_prompt(
 - Special Focus (Pure Exam Traps, Similarities & Differences ONLY): Every question must set a deliberate medical exam trap targeting common student pitfalls from the lecture material.
 - Include a strong mix of:
   (1) Similarities & Differences traps: what two closely related entities/drugs/conditions/mechanisms share vs. the exact feature/exception/difference that separates them.
-  (2) Look-alikes & confusable terms/drugs/organisms/labs.
+  (2) Look-alikes & confusable terms/drugs/agents/labs.
   (3) Directionality reversals (increase vs. decrease, elevation vs. reduction, agonist vs. antagonist, induction vs. inhibition) and critical exceptions.
+- Verify scientific accuracy across all items and exceptions before setting `correct_option_id`.
 - SHORT & COMPLETE OPTIONS ONLY (CRITICAL): Every single option MUST be short, crisp, and complete on its own (ideally 2–6 words, STRICTLY <= 50 characters). NEVER write long sentences or clauses in options that get cut off!
 - OPTION COUNT DISTRIBUTION: Most questions (around 65–75%) should have 4 options, while the rest vary naturally between 3 and 5 options so questions are NOT all 3 options.
 - COMBINATION / ALL-OF-ABOVE / NONE OPTIONS IN TRAPS MODE: You may use short options such as "A, B, or C only", "All of these", or "None of these" when appropriate—ONLY when the order/lettering matches the exact final `options` list and `correct_option_id` accurately points to the true answer! Prefer clean standalone options or exact matching labels so there is zero mismatch.
@@ -829,8 +831,8 @@ def build_mcq_json_prompt(
     else:
         focus_rules = f"""
 {multi_rule}
-- Special Focus (Balanced High-Yield Exam Mastery): Balance questions across (1) concise clinical vignettes testing diagnosis, next step, or underlying etiology, (2) core mechanisms and pathophysiology/pharmacology principles, and (3) high-yield adverse effects, contraindications, key distinctions, and exam-tested exceptions.
-- Avoid dry definition-recitation questions and low-yield trivia; make each question test genuine exam reasoning.
+- Special Focus (Balanced High-Yield Exam Mastery): Balance questions across (1) concise clinical vignettes testing diagnosis, next step, or underlying etiology, (2) core mechanisms and pathophysiology/pharmacology/physiology/pathology principles, and (3) high-yield adverse effects, contraindications, key distinctions, and exam-tested exceptions.
+- Avoid dry definition-recitation questions and low-yield trivia; make each question test genuine exam reasoning with verified scientific accuracy and exceptions.
 - Each question must have 4 short, complete options (2–6 words, STRICTLY <= 50 chars each) with plausible, tempting distractors. NEVER write long options that get cut off. Do NOT use "All of the above", "None of the above", or "Both A and B".
 - In `explanation`, briefly state why the correct option is right and why the main distractor is wrong.
 """
@@ -877,7 +879,7 @@ def build_mode_prompt(
     seen_questions: list[str] | None = None,
 ) -> str:
     multi_note = (
-        f"Note: There are {num_lectures} lectures combined below. Cover all of them and explicitly link/compare high-yield concepts across lectures where relevant.\n"
+        f"Note: There are {num_lectures} lectures combined below. Cover all of them and explicitly link/compare high-yield concepts across lectures where relevant while verifying exceptions and scientific accuracy.\n"
         if num_lectures > 1
         else "Note: Focus strictly on this single selected lecture.\n"
     )
