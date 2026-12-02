@@ -15,6 +15,9 @@ Environment variables
 from __future__ import annotations
 
 import asyncio
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 import gc
 import html
 import io
@@ -23,18 +26,15 @@ import logging
 import os
 import random
 import re
-from collections import Counter
-from dataclasses import dataclass, field
-from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import requests
 from fpdf import FPDF
 from fpdf.enums import MethodReturnValue, XPos, YPos
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, ValidationError
 from pypdf import PdfReader
+import requests
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update, User
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
@@ -115,6 +115,9 @@ HL_ORANGE = (255, 218, 170)
 
 LETTERS = "ABCDEFGHIJ"
 
+# سجل الاستخدام في الذاكرة (آخر 5000 حدث)
+USAGE_LOG: deque[dict] = deque(maxlen=5000)
+
 
 # ============================================================================
 # Prompts
@@ -127,7 +130,7 @@ SOURCE RULES
 - Ignore boilerplate: titles, learning objectives, lecturer names, references, dates, page numbers.
 
 WHAT IS HIGH-YIELD
-- Core mechanisms and the pathophysiology / pharmacology / physiology principles behind them, including what happens when they fail.
+- Core mechanisms and the pathophysiology / pharmacology / physiology / pathology principles behind them, including what happens when they fail.
 - Classic presentations and the single feature that separates a diagnosis from its look-alikes.
 - First-line choices, key indications, contraindications, adverse effects, important numbers and thresholds, and the exceptions to rules.
 - Skip trivia: dates, eponym history, minor lists, rarely tested detail.
@@ -169,6 +172,25 @@ SAQ ITEM FIELDS
 - model_points: 2 to 5 short key points that together form the model answer, as a marking scheme (each max 160 characters).
 - pearl: one short high-yield tip or common trap, or an empty string if none.
 Questions must demand reasoning (mechanisms, comparisons, clinical logic), not definition recitation.
+"""
+
+# Appended for "mcq" and "traps": the audience is a medical-school student, not USMLE.
+SHORT_STEM_RULES = """
+LENGTH OVERRIDE (these limits replace the length limits above)
+- The audience is a medical-school student sitting a university exam, NOT USMLE. No long clinical vignettes.
+- vignette: 1 to 2 short sentences, max about 40 words (or an empty string).
+- question: max 120 characters if a vignette exists, max 150 otherwise.
+"""
+
+# Appended for "traps" only: allows quick-fire items with combined options.
+COMBO_RULES = """
+TRAPS FORMAT OVERRIDE (this lifts the ban on combined options, only for the quick-fire items)
+- For about one third of the items use the quick-fire format:
+  * vignette: 3 or 4 short statements labeled "1." to "4." (or "A." to "C."), each under 15 words, and nothing else.
+  * question: a short lead-in such as "Which statements are correct?"
+  * correct_answer and distractors: combined options only, for example "1 and 3 only", "2, 3 and 4", "A & C", "All of these". Do not mix combined and normal options in the same item.
+  * each statement must be clearly true or false according to the lectures.
+- All other items stay normal trap items with ordinary options.
 """
 
 MCQ_TYPES_BALANCED = [
@@ -214,13 +236,18 @@ MODE_INSTRUCTIONS = {
     "traps": (
         "FOCUS: exam traps and close distinctions. Every item must test a genuine pitfall: a look-alike, "
         "a reversal, an exception, or a near-miss distractor that a rushed student would pick. "
-        "The explanation must say exactly why the trap answer is wrong."
+        "The explanation must say exactly why the trap answer is wrong. "
+        "Also include quick-fire items (about one third of the set): short numbered statements "
+        "(1, 2, 3, 4) or lettered statements (A, B, C) with combined answer options."
     ),
     "links": (
         "FOCUS: natural cross-lecture integration. Every item must REQUIRE facts from at least two different "
         "lectures (list them in lectures_used). Write them as realistic exam questions, not as artificial "
         "'compare lecture X and Y' templates, and never mention lectures in the text. Rotate the lecture "
-        "pairs so that every lecture appears in several items."
+        "pairs so that every lecture appears in several items. "
+        "SCIENTIFIC CHECK: verify every option individually against known exceptions and specific "
+        "chemical/biological properties (for example, do not confuse oxidase vs catalase results in "
+        "Neisseria). Never build a link that has a known exception."
     ),
 }
 
@@ -249,12 +276,21 @@ def build_mcq_prompt(
         if n_lectures > 1 and mode != "links"
         else ""
     )
+    rules = MCQ_RULES
+    if mode in ("mcq", "traps"):
+        rules += SHORT_STEM_RULES
+    if mode == "traps":
+        rules = rules.replace(
+            '- Never use "All of the above", "None of the above", "Both A and B" or any option that refers to other options.',
+            "- Do not use options that refer to other options, except in the quick-fire format described below.",
+        )
+        rules += COMBO_RULES
     return f"""{MODE_INSTRUCTIONS[mode]}
 {multi}
 
 TARGET QUESTION-TYPE MIX (approximate, adapt to what the material supports):
 {_type_plan(types_list, count)}
-{MCQ_RULES}{_avoid_block(seen_points)}
+{rules}{_avoid_block(seen_points)}
 LECTURE MATERIAL
 \"\"\"
 {lecture_text}
@@ -445,9 +481,25 @@ BANNED_OPTION = re.compile(
     re.I,
 )
 
+# Combined / numbered options such as "1 and 3 only", "2, 3 and 4", "A & C".
+COMBO_ITEM = re.compile(r"[A-E1-9](?:\s*(?:,|&|and)\s*[A-E1-9])+(?:\s+only)?", re.I)
 
-def finalize_mcq(m: MCQ) -> dict | None:
-    """Validate one model item and turn it into a shuffled, poll-ready dict."""
+
+def is_combo_option(opt: str) -> bool:
+    return bool(COMBO_ITEM.fullmatch(opt.strip())) or bool(BANNED_OPTION.search(opt))
+
+
+def _combo_sort_key(opt: str) -> tuple[int, str]:
+    low = opt.lower()
+    return (1 if ("all of" in low or "none of" in low) else 0, low)
+
+
+def finalize_mcq(m: MCQ, allow_combos: bool = False) -> dict | None:
+    """Validate one model item and turn it into a poll-ready dict.
+
+    allow_combos=True (traps mode only): combined options are accepted and, when
+    present, the options are sorted in a fixed logical order instead of shuffled.
+    """
     question = clean_inline(m.question)
     correct = clean_inline(m.correct_answer)
     if not question or not correct:
@@ -463,15 +515,27 @@ def finalize_mcq(m: MCQ) -> dict | None:
     if len(options) < 3:
         return None
     options = options[:5]  # correct answer is first, so it is always kept
-    if any(len(o) > POLL_OPTION_MAX or BANNED_OPTION.search(o) for o in options):
+    if any(len(o) > POLL_OPTION_MAX for o in options):
+        return None
+    if not allow_combos and any(BANNED_OPTION.search(o) for o in options):
         return None
 
-    random.shuffle(options)
+    vignette = clean_inline(m.vignette)
+    combo = allow_combos and any(is_combo_option(o) for o in options)
+    if combo:
+        if not vignette:  # combined options are meaningless without the statements
+            return None
+        # put each numbered/lettered statement on its own line
+        vignette = re.sub(r"\s+(?=(?:[1-9]|[A-E])[.)]\s)", "\n", vignette)
+        options.sort(key=_combo_sort_key)  # fixed logical order, no shuffle
+    else:
+        random.shuffle(options)
+
     return {
         "point": clean_inline(m.testing_point) or question[:80],
         "type": clean_inline(m.question_type),
         "n_lec": len({int(x) for x in m.lectures_used if isinstance(x, int)}),
-        "vignette": clean_inline(m.vignette),
+        "vignette": vignette,
         "question": question,
         "options": options,
         "correct": options.index(correct),
@@ -752,7 +816,6 @@ class PdfBuilder:
                 text = text.replace(src, dst)
         if self.font == "Helvetica":
             text = text.encode("latin-1", errors="replace").decode("latin-1")
-        # break absurdly long tokens so multi_cell never raises
         return " ".join(
             chunk for word in text.split(" ") for chunk in ([word[i : i + 35] for i in range(0, len(word), 35)] if len(word) > 40 else [word])
         )
@@ -969,9 +1032,13 @@ async def notify_admin(
     file_name: str | None = None,
 ) -> None:
     """Usage alert to the logs group for non-admin users. Never raises."""
-    if not LOGS_CHAT_ID or not user or (ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID):
+    if not user or (ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID):
         return
-    stamp = datetime.now(CAIRO_TZ).strftime("%Y-%m-%d %I:%M:%S %p")
+    now = datetime.now(CAIRO_TZ)
+    USAGE_LOG.append({"ts": now, "uid": user.id, "user": _identity(user), "details": details})
+    if not LOGS_CHAT_ID:
+        return
+    stamp = now.strftime("%Y-%m-%d %I:%M:%S %p")
     try:
         await context.bot.send_message(
             LOGS_CHAT_ID,
@@ -1136,7 +1203,7 @@ async def produce_mcqs(lecture_text: str, n_lec: int, mode: str, count: int, see
                 break
             raise
         for raw in batch.questions:
-            item = finalize_mcq(raw)
+            item = finalize_mcq(raw, allow_combos=(mode == "traps"))
             if item and not is_near_duplicate(item["point"], known):
                 collected.append(item)
                 known.append(item["point"])
@@ -1359,6 +1426,36 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("🗑 تم مسح كل المحاضرات والبيانات المؤقتة. أرسل ملفات PDF جديدة للبدء.")
 
 
+async def cmd_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    # صامت تمامًا لأي حد غير الأدمن
+    if not user or ADMIN_CHAT_ID is None or user.id != ADMIN_CHAT_ID:
+        return
+    if not context.args or context.args[0].lower() != "history":
+        await update.message.reply_text("الاستخدام: /log history")
+        return
+
+    cutoff = datetime.now(CAIRO_TZ) - timedelta(hours=24)
+    rows = [e for e in USAGE_LOG if e["ts"] >= cutoff]
+    if not rows:
+        await update.message.reply_text("لا توجد تسجيلات في آخر 24 ساعة.")
+        return
+
+    users = len({e["uid"] for e in rows})
+    await update.message.reply_text(
+        f"📋 سجل آخر 24 ساعة\nالأحداث: {len(rows)} | المستخدمون: {users}"
+    )
+    chunk = ""
+    for e in rows:
+        entry = f"{e['ts'].strftime('%m-%d %I:%M:%S %p')} | {e['user']}\n   {e['details']}\n\n"
+        if len(chunk) + len(entry) > 3800:
+            await update.message.reply_text(chunk.strip())
+            chunk = ""
+        chunk += entry
+    if chunk.strip():
+        await update.message.reply_text(chunk.strip())
+
+
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await guard(update):
         s = get_session(context)
@@ -1512,6 +1609,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(CommandHandler("log", cmd_log))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_handler(CallbackQueryHandler(on_button))
