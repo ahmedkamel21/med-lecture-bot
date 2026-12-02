@@ -8,7 +8,10 @@ Environment variables
   ADMIN_CHAT_ID                           your user id (excluded from usage alerts)
   LOGS_CHAT_ID                            group that receives usage alerts
   FORWARD_UPLOADS=1|0                     forward users' PDFs to the logs group (default 1)
-  ALLOWED_USER_IDS=1,2,3                  optional whitelist (empty = open to everyone)
+  UNLIMITED_USERNAMES=a,b                 Telegram usernames with unlimited use (the admin is always unlimited)
+  LIMITED_USERNAMES=c,d                   usernames limited to DAILY_LIMIT generations per day
+  DAILY_LIMIT=3                           daily generations for limited users (default 3)
+  Anyone not in the two lists (and not the admin) is ignored silently.
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
 """
@@ -66,12 +69,13 @@ def _env_int(name: str) -> int | None:
         return None
 
 
-def _env_id_set(name: str) -> set[int]:
-    out: set[int] = set()
-    for part in os.environ.get(name, "").replace(";", ",").split(","):
-        part = part.strip()
-        if part.lstrip("-").isdigit():
-            out.add(int(part))
+def _env_username_set(name: str) -> set[str]:
+    """Parse 'user1, @User2; user3' (commas, spaces, newlines, t.me links) into lowercase usernames."""
+    out: set[str] = set()
+    for part in re.split(r"[,;\s]+", os.environ.get(name, "")):
+        part = re.sub(r"^(?:https?://)?t\.me/", "", part.strip().lower()).lstrip("@")
+        if part:
+            out.add(part)
     return out
 
 
@@ -79,7 +83,9 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 ADMIN_CHAT_ID = _env_int("ADMIN_CHAT_ID")
 LOGS_CHAT_ID = _env_int("LOGS_CHAT_ID")
-ALLOWED_USER_IDS = _env_id_set("ALLOWED_USER_IDS")
+UNLIMITED_USERNAMES = _env_username_set("UNLIMITED_USERNAMES")
+LIMITED_USERNAMES = _env_username_set("LIMITED_USERNAMES")
+DAILY_LIMIT = _env_int("DAILY_LIMIT") or 3
 FORWARD_UPLOADS = os.environ.get("FORWARD_UPLOADS", "1") != "0"
 
 MODELS = [
@@ -1009,12 +1015,57 @@ def get_session(context: ContextTypes.DEFAULT_TYPE) -> Session:
 # ============================================================================
 # Telegram helpers
 # ============================================================================
-def is_allowed(user: User | None) -> bool:
+QUOTA: dict[str, tuple[str, int]] = {}  # username -> (Cairo date, generations used that day)
+
+
+def get_role(user: User | None) -> str | None:
+    """'admin' | 'unlimited' | 'limited' | None (None = ignored silently)."""
     if not user:
+        return None
+    if ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID:
+        return "admin"
+    uname = (user.username or "").lower()
+    if not uname:
+        return None
+    if uname in UNLIMITED_USERNAMES:
+        return "unlimited"
+    if uname in LIMITED_USERNAMES:
+        return "limited"
+    return None
+
+
+def is_allowed(user: User | None) -> bool:
+    return get_role(user) is not None
+
+
+def _today() -> str:
+    return datetime.now(CAIRO_TZ).strftime("%Y-%m-%d")
+
+
+def quota_used(user: User) -> int:
+    day, n = QUOTA.get((user.username or "").lower(), ("", 0))
+    return n if day == _today() else 0
+
+
+def quota_try_consume(user: User) -> bool:
+    used = quota_used(user)
+    if used >= DAILY_LIMIT:
         return False
-    if not ALLOWED_USER_IDS:
-        return True
-    return user.id in ALLOWED_USER_IDS or (ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID)
+    QUOTA[(user.username or "").lower()] = (_today(), used + 1)
+    return True
+
+
+def quota_refund(user: User) -> None:
+    used = quota_used(user)
+    if used > 0:
+        QUOTA[(user.username or "").lower()] = (_today(), used - 1)
+
+
+def quota_line(user: User | None) -> str:
+    if get_role(user) == "limited" and user:
+        left = max(0, DAILY_LIMIT - quota_used(user))
+        return f"- المحاولات المتبقية اليوم: {left} من {DAILY_LIMIT} (تتجدد منتصف الليل بتوقيت القاهرة)"
+    return "- الاستخدام: غير محدود"
 
 
 def _identity(user: User | None) -> str:
@@ -1151,7 +1202,7 @@ def scope_text(s: Session) -> str:
     return f"النطاق الحالي: كل المحاضرات مجمّعة ({len(s.lectures)})"
 
 
-def status_text(s: Session) -> str:
+def status_text(s: Session, user: User | None = None) -> str:
     total_kb = round(sum(len(l.text) for l in s.lectures) / 1024, 1)
     lines = [
         "ℹ️ حالة الجلسة",
@@ -1162,6 +1213,8 @@ def status_text(s: Session) -> str:
         f"- ملخص جاهز: {'نعم' if s.summary else 'لا'}",
         f"- نقاط مسجّلة لتفادي التكرار: {sum(len(v) for v in s.seen.values())}",
     ]
+    if user:
+        lines.insert(1, quota_line(user))
     if s.lectures:
         lines.append("\nالمحاضرات:")
         lines += [f"{i}. {l.title}" for i, l in enumerate(s.lectures, 1)]
@@ -1248,14 +1301,15 @@ async def send_saq_messages(message: Message, items: list[dict], start: int = 1)
         await asyncio.sleep(0.4)
 
 
-async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, mode: str, more: bool) -> None:
+async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, mode: str, more: bool) -> bool:
+    """Returns True only if content was actually delivered (used for the daily quota)."""
     targets = s.targets()
     if not targets:
         await query.message.reply_text("أرسل ملف PDF لمحاضرة واحدة على الأقل أولًا.")
-        return
+        return False
     if mode == "links" and not s.can_link():
         await query.message.reply_text("الربط بين المحاضرات يحتاج محاضرتين أو أكثر في الوضع المجمّع.", reply_markup=main_keyboard(s))
-        return
+        return False
 
     text = build_lecture_text(targets)
     n_lec = len(targets)
@@ -1271,7 +1325,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
             items = await produce_mcqs(text, n_lec, mode, MCQ_MORE if more else MCQ_FIRST, seen)
             if not items:
                 await safe_edit(wait, "لم أتمكن من توليد أسئلة صالحة هذه المرة. حاول مرة أخرى.")
-                return
+                return False
             start = len(s.mcq_all) + 1 if more else 1
             if more:
                 s.mcq_all.extend(items)
@@ -1295,7 +1349,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
             items = [x for x in (finalize_saq(q) for q in batch.questions) if x and not is_near_duplicate(x["point"], s.seen.get("saq", []))]
             if not items:
                 await safe_edit(wait, "لم أتمكن من توليد أسئلة SAQ صالحة. حاول مرة أخرى.")
-                return
+                return False
             start = len(s.saq) + 1 if more else 1
             s.saq = s.saq + items if more else items
             s.remember("saq", [i["point"] for i in items])
@@ -1311,7 +1365,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
             saqs = [x for x in (finalize_saq(q) for q in batch.saqs) if x and not is_near_duplicate(x["point"], s.seen.get("saq", []))]
             if not mcqs and not saqs:
                 await safe_edit(wait, "لم أتمكن من توليد مجموعة Mix صالحة. حاول مرة أخرى.")
-                return
+                return False
             mcq_start, saq_start = len(s.mix_mcq) + 1, len(s.mix_saq) + 1
             s.mix_mcq = s.mix_mcq + mcqs if more else mcqs
             s.mix_saq = s.mix_saq + saqs if more else saqs
@@ -1330,7 +1384,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
             summary = finalize_summary(doc)
             if not summary:
                 await safe_edit(wait, "لم أتمكن من توليد ملخص صالح. حاول مرة أخرى.")
-                return
+                return False
             s.summary = summary
             data = await asyncio.to_thread(pdf_summary, s.label(), summary)
             await wait.delete()
@@ -1341,7 +1395,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
             content, count = build_anki_file(batch.cards, s.label())
             if not count:
                 await safe_edit(wait, "لم أتمكن من توليد بطاقات صالحة. حاول مرة أخرى.")
-                return
+                return False
             await wait.delete()
             file = io.BytesIO(content.encode("utf-8"))
             file.name = f"{safe_filename(s.label())}_anki.txt"
@@ -1352,12 +1406,16 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
                 reply_markup=main_keyboard(s),
             )
 
+        return True
+
     except GenerationError as e:
         logger.error("Generation failed: %s", e)
         await safe_edit(wait, "⚠️ خدمة التوليد مشغولة حاليًا. انتظر قليلًا ثم أعد المحاولة.")
+        return False
     except Exception as e:  # noqa: BLE001
         logger.exception("Unexpected generation error")
         await safe_edit(wait, f"⚠️ حدث خطأ غير متوقع ({type(e).__name__}). حاول مرة أخرى.")
+        return False
 
 
 async def _send_pdf(message: Message, data: bytes, filename: str, caption: str, s: Session) -> None:
@@ -1395,11 +1453,8 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, s: Session, kind
 # Handlers
 # ============================================================================
 async def guard(update: Update) -> bool:
-    if is_allowed(update.effective_user):
-        return True
-    if update.effective_message:
-        await update.effective_message.reply_text("عذرًا، هذا البوت غير متاح لحسابك حاليًا.")
-    return False
+    # Silent for anyone outside the two lists: no reply, no Gemini call, no quota use.
+    return is_allowed(update.effective_user)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1408,14 +1463,15 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     s = get_session(context)
     await notify_admin(context, update.effective_user, "فتح البوت (/start)")
     await update.message.reply_text(
-        f"{WELCOME.format(max=MAX_LECTURES)}\n\n{scope_text(s)}", reply_markup=main_keyboard(s)
+        f"{WELCOME.format(max=MAX_LECTURES)}\n\n{scope_text(s)}\n{quota_line(update.effective_user)}",
+        reply_markup=main_keyboard(s),
     )
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if await guard(update):
         s = get_session(context)
-        await update.message.reply_text(status_text(s), reply_markup=main_keyboard(s))
+        await update.message.reply_text(status_text(s, update.effective_user), reply_markup=main_keyboard(s))
 
 
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1520,8 +1576,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    if not is_allowed(query.from_user):
-        await query.answer("غير مصرح لك باستخدام البوت.", show_alert=True)
+    role = get_role(query.from_user)
+    if role is None:  # not in either list: ignore completely
         return
     s = get_session(context)
     action, _, arg = (query.data or "").partition(":")
@@ -1530,15 +1586,27 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if s.busy:  # check-and-set without an await in between => race-free
             await query.answer("⏳ هناك طلب قيد التنفيذ، انتظر حتى ينتهي.", show_alert=True)
             return
+        counted = False
+        if action in ("gen", "more") and role == "limited":
+            if not quota_try_consume(query.from_user):
+                await query.answer(
+                    f"وصلت للحد اليومي ({DAILY_LIMIT} مرات). يتجدد منتصف الليل بتوقيت القاهرة.",
+                    show_alert=True,
+                )
+                return
+            counted = True
         s.busy = True
         await query.answer()
+        ok = False
         try:
             if action == "exp":
                 await run_export(query, context, s, arg)
             else:
-                await run_generation(query, context, s, arg, more=action == "more")
+                ok = await run_generation(query, context, s, arg, more=action == "more")
         finally:
             s.busy = False
+            if counted and not ok:  # failed generations do not cost the user a try
+                quota_refund(query.from_user)
             gc.collect()
         return
 
@@ -1548,7 +1616,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if action == "menu":
         await safe_edit(msg, f"{scope_text(s)}\nاختر ما تريد:", main_keyboard(s))
     elif action == "status":
-        await msg.reply_text(status_text(s), reply_markup=main_keyboard(s))
+        await msg.reply_text(status_text(s, query.from_user), reply_markup=main_keyboard(s))
     elif action == "lectures":
         if not s.lectures:
             await msg.reply_text("لا توجد محاضرات بعد. أرسل ملف PDF أولًا.")
@@ -1593,6 +1661,13 @@ async def post_init(app: Application) -> None:
 def main() -> None:
     if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
         raise ValueError("اضبط TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في متغيرات البيئة.")
+
+    if ADMIN_CHAT_ID is None and not UNLIMITED_USERNAMES and not LIMITED_USERNAMES:
+        logger.warning("No admin and no usernames configured: the bot will ignore everyone.")
+    logger.info(
+        "Access: admin=%s | unlimited=%d | limited=%d (daily limit %d)",
+        ADMIN_CHAT_ID, len(UNLIMITED_USERNAMES), len(LIMITED_USERNAMES), DAILY_LIMIT,
+    )
 
     asyncio.set_event_loop(asyncio.new_event_loop())
     app = (
