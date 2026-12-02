@@ -1,0 +1,1525 @@
+"""High-Yield Medical Exam Tutor - Telegram bot (v2).
+
+Pipeline: PDF lectures -> text -> Gemini (structured JSON via pydantic schemas)
+-> validated items -> Telegram quiz polls / spoiler messages / PDF / Anki file.
+
+Environment variables
+  TELEGRAM_BOT_TOKEN, GEMINI_API_KEY      required
+  ADMIN_CHAT_ID                           your user id (excluded from usage alerts)
+  LOGS_CHAT_ID                            group that receives usage alerts
+  FORWARD_UPLOADS=1|0                     forward users' PDFs to the logs group (default 1)
+  ALLOWED_USER_IDS=1,2,3                  optional whitelist (empty = open to everyone)
+  GEMINI_MODELS=a,b,c                     optional override of the fallback chain
+  PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
+"""
+from __future__ import annotations
+
+import asyncio
+import gc
+import html
+import io
+import json
+import logging
+import os
+import random
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import requests
+from fpdf import FPDF
+from fpdf.enums import MethodReturnValue, XPos, YPos
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, ValidationError
+from pypdf import PdfReader
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update, User
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("medbot")
+
+
+# ============================================================================
+# Configuration
+# ============================================================================
+def _env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        logger.warning("Invalid integer in %s: %r", name, raw)
+        return None
+
+
+def _env_id_set(name: str) -> set[int]:
+    out: set[int] = set()
+    for part in os.environ.get(name, "").replace(";", ",").split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            out.add(int(part))
+    return out
+
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+ADMIN_CHAT_ID = _env_int("ADMIN_CHAT_ID")
+LOGS_CHAT_ID = _env_int("LOGS_CHAT_ID")
+ALLOWED_USER_IDS = _env_id_set("ALLOWED_USER_IDS")
+FORWARD_UPLOADS = os.environ.get("FORWARD_UPLOADS", "1") != "0"
+
+MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.5-flash"
+    ).split(",")
+    if m.strip()
+]
+
+CAIRO_TZ = ZoneInfo("Africa/Cairo")
+MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
+MAX_LECTURES = 8
+MAX_CHARS_SINGLE = 120_000  # Gemini Flash has a very large context; 28k was wasting it
+MAX_CHARS_TOTAL = 300_000  # shared fairly between lectures in combined mode
+MIN_CHARS_PER_LECTURE = 4_000
+GEN_TIMEOUT_SECONDS = 150
+MAX_SEEN_POINTS = 150
+
+MCQ_FIRST, MCQ_MORE = 30, 15
+SAQ_FIRST, SAQ_MORE = 12, 10
+MIX_MCQ, MIX_SAQ = 10, 5
+
+# Telegram quiz poll limits
+POLL_QUESTION_MAX = 300
+POLL_OPTION_MAX = 100
+POLL_EXPLANATION_MAX = 200
+
+HL_YELLOW = (255, 232, 95)
+HL_GREEN = (185, 240, 195)
+HL_CYAN = (175, 228, 250)
+HL_ORANGE = (255, 218, 170)
+
+LETTERS = "ABCDEFGHIJ"
+
+
+# ============================================================================
+# Prompts
+# ============================================================================
+SYSTEM_PROMPT = """You are a senior medical educator and a professional exam-item writer (NBME / USMLE style). You build high-yield practice material for a medical student preparing for English-language medical exams.
+
+SOURCE RULES
+- Ground every item in the supplied lecture material. You may add standard textbook knowledge only to complete a realistic scenario (typical vitals, plausible labs). Never contradict the lectures and never test a fact that is neither in the lectures nor universally accepted medical consensus.
+- The text comes from PDF extraction and may be messy (broken tables, slide fragments). If a point is ambiguous or garbled, skip it instead of guessing.
+- Ignore boilerplate: titles, learning objectives, lecturer names, references, dates, page numbers.
+
+WHAT IS HIGH-YIELD
+- Core mechanisms and the pathophysiology / pharmacology / physiology principles behind them, including what happens when they fail.
+- Classic presentations and the single feature that separates a diagnosis from its look-alikes.
+- First-line choices, key indications, contraindications, adverse effects, important numbers and thresholds, and the exceptions to rules.
+- Skip trivia: dates, eponym history, minor lists, rarely tested detail.
+
+ACCURACY (non-negotiable)
+- Before finalising any item, confirm the keyed answer is unambiguously the single best answer and that every distractor is wrong for a reason you could state.
+- Watch for exceptions to rules and for direction reversals (increase/decrease, agonist/antagonist, induction/inhibition).
+- Never invent doses, values or guidelines that the material does not support.
+
+STYLE
+- English only. Plain text only: no markdown, no asterisks, no headers, no tables, no emojis.
+- Write like a real exam, not like a slide: rephrase, never copy sentences from the lectures.
+"""
+
+MCQ_RULES = """
+MCQ ITEM FIELDS
+- testing_point: the single concept tested, max 12 words (used to avoid repeats).
+- question_type: a short label for the item type.
+- lectures_used: the lecture numbers (as numbered in the material) whose content the item needs.
+- vignette: a concise scenario of 2 to 5 sentences (age/sex, setting, key history, findings, relevant vitals/labs) or, for basic-science lectures, a short experimental or physiologic scenario. Use an empty string when the item is better asked directly (pure mechanism or pharmacology recall). The vignette must NOT contain the question and must never mention lectures, slides or the material.
+- question: the lead-in, one complete question or instruction (max 200 characters if a vignette exists, max 250 otherwise). It must be answerable without seeing the options.
+- correct_answer: the single best answer, short and complete (2 to 7 words, max 60 characters).
+- distractors: 3 or 4 wrong answers from the same category as the correct answer, similar in length and specificity, each plausible to a student who half-knows the topic (max 60 characters each).
+- quick_explanation: max 170 characters, why the correct answer is right.
+- explanation: 1 to 3 sentences: why it is right and why the most tempting distractor is wrong.
+
+QUALITY RULES
+- One idea per item. No trick wording. Avoid negatives ("EXCEPT", "NOT") in more than 1 of 10 items.
+- Never use "All of the above", "None of the above", "Both A and B" or any option that refers to other options.
+- Do not leak the answer through length, grammar or a word repeated from the stem. Do not worry about the answer position: the code shuffles options.
+- Do not name the diagnosis in the vignette if the item asks for it. Prefer second-step reasoning (mechanism, next step, adverse effect, expected finding) over first-step recall.
+- VARIETY: vary stem structure, patient age/sex, setting (ED, clinic, ward, lab, post-op, follow-up) and opening words. Never open more than three vignettes with the same pattern.
+"""
+
+SAQ_RULES = """
+SAQ ITEM FIELDS
+- testing_point: the concept tested, max 12 words.
+- question: a clear exam-style short-answer question (a brief case or a direct command such as Explain, Compare, Outline, Justify, Describe the mechanism of...).
+- model_points: 2 to 5 short key points that together form the model answer, as a marking scheme (each max 160 characters).
+- pearl: one short high-yield tip or common trap, or an empty string if none.
+Questions must demand reasoning (mechanisms, comparisons, clinical logic), not definition recitation.
+"""
+
+MCQ_TYPES_BALANCED = [
+    "most likely diagnosis from a vignette",
+    "next best step in management",
+    "underlying mechanism or pathophysiology",
+    "drug mechanism or most likely adverse effect",
+    "expected lab / imaging / histology / physiologic finding",
+    "etiology or risk factor",
+    "most appropriate drug or treatment and why",
+    "predicted change or compensatory response",
+    "contraindication or interaction",
+    "complication of a condition or therapy",
+]
+
+MCQ_TYPES_TRAPS = [
+    "look-alike pair (two similar drugs/diseases/findings)",
+    "direction reversal (increase vs decrease, agonist vs antagonist)",
+    "exception to a rule",
+    "threshold or number confusion",
+    "first-line vs second-line, or acute vs chronic setting",
+    "mechanism vs effect confusion",
+    "same finding in two diseases: the discriminating feature",
+    "timing or sequence confusion",
+    "common student misconception",
+]
+
+MCQ_TYPES_LINKS = [
+    "integrated vignette that needs facts from two lectures",
+    "mechanism from one lecture that explains a finding from another",
+    "discriminating feature between entities from different lectures",
+    "drug or concept from one lecture applied to a disease from another",
+    "shared pathway or shared adverse effect across lectures",
+    "complication in one topic caused by therapy from another",
+]
+
+MODE_INSTRUCTIONS = {
+    "mcq": (
+        "FOCUS: balanced high-yield exam mastery. About 60-70% should be clinical vignettes testing "
+        "diagnosis, next step or etiology; the rest should test core mechanisms, adverse effects, "
+        "contraindications and key distinctions. Avoid pure definition questions."
+    ),
+    "traps": (
+        "FOCUS: exam traps and close distinctions. Every item must test a genuine pitfall: a look-alike, "
+        "a reversal, an exception, or a near-miss distractor that a rushed student would pick. "
+        "The explanation must say exactly why the trap answer is wrong."
+    ),
+    "links": (
+        "FOCUS: natural cross-lecture integration. Every item must REQUIRE facts from at least two different "
+        "lectures (list them in lectures_used). Write them as realistic exam questions, not as artificial "
+        "'compare lecture X and Y' templates, and never mention lectures in the text. Rotate the lecture "
+        "pairs so that every lecture appears in several items."
+    ),
+}
+
+
+def _type_plan(types_list: list[str], count: int) -> str:
+    plan = Counter(random.choices(types_list, k=count))
+    return "\n".join(f"- {n} x {t}" for t, n in plan.most_common())
+
+
+def _avoid_block(seen_points: list[str]) -> str:
+    if not seen_points:
+        return ""
+    sample = "\n".join(f"- {p}" for p in seen_points[-90:])
+    return (
+        "\nALREADY COVERED IN THIS SESSION (do not test these again; choose different concepts or a "
+        "genuinely new angle):\n" + sample + "\n"
+    )
+
+
+def build_mcq_prompt(
+    lecture_text: str, n_lectures: int, count: int, mode: str, seen_points: list[str]
+) -> str:
+    types_list = {"mcq": MCQ_TYPES_BALANCED, "traps": MCQ_TYPES_TRAPS, "links": MCQ_TYPES_LINKS}[mode]
+    multi = (
+        f"There are {n_lectures} lectures. Spread the questions across ALL of them."
+        if n_lectures > 1 and mode != "links"
+        else ""
+    )
+    return f"""{MODE_INSTRUCTIONS[mode]}
+{multi}
+
+TARGET QUESTION-TYPE MIX (approximate, adapt to what the material supports):
+{_type_plan(types_list, count)}
+{MCQ_RULES}{_avoid_block(seen_points)}
+LECTURE MATERIAL
+\"\"\"
+{lecture_text}
+\"\"\"
+
+Now write exactly {count} multiple-choice questions following every rule above."""
+
+
+def build_saq_prompt(lecture_text: str, n_lectures: int, count: int, seen_points: list[str]) -> str:
+    multi = f"There are {n_lectures} lectures; cover all of them and add cross-lecture reasoning." if n_lectures > 1 else ""
+    return f"""Write high-yield short-answer questions (SAQs) that test reasoning: mechanisms, comparisons, clinical logic.
+{multi}
+{SAQ_RULES}{_avoid_block(seen_points)}
+LECTURE MATERIAL
+\"\"\"
+{lecture_text}
+\"\"\"
+
+Now write exactly {count} SAQs."""
+
+
+def build_mix_prompt(
+    lecture_text: str, n_lectures: int, n_mcq: int, n_saq: int, seen_points: list[str]
+) -> str:
+    multi = f"There are {n_lectures} lectures; cover all of them and include cross-lecture items." if n_lectures > 1 else ""
+    return f"""Build a self-test practice set. {MODE_INSTRUCTIONS['mcq']}
+Make roughly one third of the MCQs trap-style (close distinctions).
+{multi}
+TARGET MCQ TYPE MIX:
+{_type_plan(MCQ_TYPES_BALANCED + MCQ_TYPES_TRAPS, n_mcq)}
+{MCQ_RULES}{SAQ_RULES}{_avoid_block(seen_points)}
+LECTURE MATERIAL
+\"\"\"
+{lecture_text}
+\"\"\"
+
+Now write exactly {n_mcq} MCQs (field "mcqs") and exactly {n_saq} SAQs (field "saqs")."""
+
+
+def build_summary_prompt(lecture_text: str, n_lectures: int) -> str:
+    multi = (
+        "Several lectures are provided: integrate them into one coherent sheet and highlight cross-lecture connections."
+        if n_lectures > 1
+        else ""
+    )
+    return f"""Create a crisp high-yield revision sheet for rapid pre-exam review.
+{multi}
+Use these sections where the material supports them (skip a section only if it is genuinely empty):
+1. Core Mechanisms and Concepts
+2. Clinical Clues and Classic Presentations
+3. Key Comparisons and Differentials
+4. Drugs and Management (indications, first-line, adverse effects, contraindications)
+5. Traps and Exceptions
+6. Numbers and Mnemonics
+
+Each section is a list of items. Each item has a tag and a text:
+- tag must be one of: key, first_line, mechanism, clue, compare, trap, number, mnemonic, point
+- text: one self-contained, scannable line (max 220 characters). For comparisons write "A: feature | B: feature".
+- Prefer many short items over long paragraphs. Put only truly exam-critical statements under key, first_line and trap.
+- Do not copy slide sentences verbatim; compress and clarify. No markdown or asterisks.
+
+LECTURE MATERIAL
+\"\"\"
+{lecture_text}
+\"\"\"
+"""
+
+
+def build_anki_prompt(lecture_text: str, n_lectures: int) -> str:
+    multi = "Cover every lecture and add a few cross-lecture discriminator cards." if n_lectures > 1 else ""
+    return f"""Create atomic, high-yield Anki flashcards for spaced repetition.
+{multi}
+Rules:
+- One fact per card. If a list is testable, split it into separate cards; never create "list all" cards.
+- front: a question, a mini clinical clue or a focused prompt. back: the answer FIRST, then at most one short line (why / trap).
+- Mix card types: mechanism, clinical clue to diagnosis, drug to mechanism or adverse effect, X vs Y discriminator, number or threshold, exception.
+- tag: one topical tag using letters, digits and underscores only (for example Cardio_Antiarrhythmics).
+- Quantity: as many cards as the material justifies (typically 25 to 80). No filler, no duplicates, no cloze syntax, no tabs or line breaks inside fields.
+
+LECTURE MATERIAL
+\"\"\"
+{lecture_text}
+\"\"\"
+"""
+
+
+# ============================================================================
+# Structured-output schemas
+# ============================================================================
+class MCQ(BaseModel):
+    testing_point: str
+    question_type: str
+    lectures_used: list[int]
+    vignette: str
+    question: str
+    correct_answer: str
+    distractors: list[str]
+    quick_explanation: str
+    explanation: str
+
+
+class MCQBatch(BaseModel):
+    questions: list[MCQ]
+
+
+class SAQ(BaseModel):
+    testing_point: str
+    question: str
+    model_points: list[str]
+    pearl: str
+
+
+class SAQBatch(BaseModel):
+    questions: list[SAQ]
+
+
+class MixBatch(BaseModel):
+    mcqs: list[MCQ]
+    saqs: list[SAQ]
+
+
+class SummaryItem(BaseModel):
+    tag: str
+    text: str
+
+
+class SummarySection(BaseModel):
+    heading: str
+    items: list[SummaryItem]
+
+
+class SummaryDoc(BaseModel):
+    sections: list[SummarySection]
+
+
+class AnkiCard(BaseModel):
+    front: str
+    back: str
+    tag: str
+
+
+class AnkiBatch(BaseModel):
+    cards: list[AnkiCard]
+
+
+# ============================================================================
+# Text helpers
+# ============================================================================
+def clean_inline(text: str) -> str:
+    """Single-line plain text: no markdown leftovers, collapsed whitespace."""
+    if not text:
+        return ""
+    text = str(text).replace("*", "").replace("`", "")
+    text = re.sub(r"^\s*#{1,6}\s*", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    if " " in cut[limit // 2 :]:
+        cut = cut[: cut.rfind(" ")]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+def safe_filename(label: str) -> str:
+    return re.sub(r"[^\w\-]+", "_", label, flags=re.UNICODE).strip("_")[:50] or "Lectures"
+
+
+def _tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 3}
+
+
+def is_near_duplicate(point: str, seen_points: list[str], threshold: float = 0.75) -> bool:
+    a = _tokens(point)
+    if not a:
+        return False
+    for other in seen_points:
+        b = _tokens(other)
+        if b and len(a & b) / len(a | b) >= threshold:
+            return True
+    return False
+
+
+BANNED_OPTION = re.compile(
+    r"\b(?:all|none) of (?:the|these)(?: above)?\b|\bboth [a-e] and [a-e]\b|\b[a-e] and [a-e] only\b",
+    re.I,
+)
+
+
+def finalize_mcq(m: MCQ) -> dict | None:
+    """Validate one model item and turn it into a shuffled, poll-ready dict."""
+    question = clean_inline(m.question)
+    correct = clean_inline(m.correct_answer)
+    if not question or not correct:
+        return None
+
+    seen: set[str] = set()
+    options: list[str] = []
+    for raw in [correct, *m.distractors]:
+        opt = clean_inline(raw)
+        if opt and opt.lower() not in seen:
+            seen.add(opt.lower())
+            options.append(opt)
+    if len(options) < 3:
+        return None
+    options = options[:5]  # correct answer is first, so it is always kept
+    if any(len(o) > POLL_OPTION_MAX or BANNED_OPTION.search(o) for o in options):
+        return None
+
+    random.shuffle(options)
+    return {
+        "point": clean_inline(m.testing_point) or question[:80],
+        "type": clean_inline(m.question_type),
+        "n_lec": len({int(x) for x in m.lectures_used if isinstance(x, int)}),
+        "vignette": clean_inline(m.vignette),
+        "question": question,
+        "options": options,
+        "correct": options.index(correct),
+        "quick": truncate(clean_inline(m.quick_explanation), POLL_EXPLANATION_MAX - 5),
+        "explanation": clean_inline(m.explanation),
+    }
+
+
+def finalize_saq(s: SAQ) -> dict | None:
+    question = clean_inline(s.question)
+    points = [clean_inline(p) for p in s.model_points if clean_inline(p)]
+    if not question or not points:
+        return None
+    return {
+        "point": clean_inline(s.testing_point) or question[:80],
+        "question": question,
+        "points": points,
+        "pearl": clean_inline(s.pearl),
+    }
+
+
+SUMMARY_TAG_STYLE = {
+    "key": ("KEY", HL_GREEN),
+    "first_line": ("FIRST-LINE", HL_GREEN),
+    "number": ("NUMBER", HL_GREEN),
+    "mechanism": ("MECHANISM", HL_CYAN),
+    "trap": ("TRAP", HL_CYAN),
+    "compare": ("COMPARE", HL_CYAN),
+    "mnemonic": ("MNEMONIC", HL_ORANGE),
+    "clue": ("CLUE", None),
+    "point": ("", None),
+}
+
+
+def finalize_summary(doc: SummaryDoc) -> dict | None:
+    sections = []
+    for sec in doc.sections:
+        items = []
+        for it in sec.items:
+            text = clean_inline(it.text)
+            tag = clean_inline(it.tag).lower().replace("-", "_")
+            if text:
+                items.append({"tag": tag if tag in SUMMARY_TAG_STYLE else "point", "text": text})
+        heading = clean_inline(sec.heading)
+        if heading and items:
+            sections.append({"heading": heading, "items": items})
+    return {"sections": sections} if sections else None
+
+
+def build_anki_file(cards: list[AnkiCard], label: str) -> tuple[str, int]:
+    lines = ["#separator:tab", "#html:false", "#tags column:3"]
+    seen: set[str] = set()
+    count = 0
+    for c in cards:
+        front, back = clean_inline(c.front), clean_inline(c.back)
+        if not front or not back or front.lower() in seen:
+            continue
+        seen.add(front.lower())
+        tag = re.sub(r"[^\w]+", "_", clean_inline(c.tag)).strip("_") or safe_filename(label)
+        lines.append(f"{front}\t{back}\t{tag}")
+        count += 1
+    return "\n".join(lines) + "\n", count
+
+
+# ============================================================================
+# Gemini wrapper
+# ============================================================================
+class GenerationError(Exception):
+    pass
+
+
+_client: genai.Client | None = None
+
+
+def get_client() -> genai.Client:
+    global _client
+    if _client is None:
+        _client = genai.Client(
+            api_key=GEMINI_API_KEY,
+            http_options=types.HttpOptions(timeout=GEN_TIMEOUT_SECONDS * 1000),
+        )
+    return _client
+
+
+def _classify_error(exc: Exception) -> str:
+    msg = str(exc).lower()
+    if any(k in msg for k in ("404", "not_found", "not found", "no longer available", "is not supported")):
+        return "skip_model"
+    if any(
+        k in msg
+        for k in ("503", "500", "unavailable", "overloaded", "high demand", "429", "resource_exhausted", "timeout", "deadline")
+    ):
+        return "retry"
+    return "fatal"
+
+
+def _strip_fences(raw: str) -> str:
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = "\n".join(ln for ln in raw.splitlines() if not ln.strip().startswith("```"))
+    return raw.strip()
+
+
+async def generate_structured(prompt: str, schema: type[BaseModel], temperature: float = 0.4):
+    """Call Gemini with a pydantic schema; fall back across models; retry transient failures."""
+    last_err: Exception | None = None
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        temperature=temperature,
+        response_mime_type="application/json",
+        response_schema=schema,
+        max_output_tokens=32768,
+    )
+    for model in MODELS:
+        for attempt in range(1, 3):
+            try:
+                resp = await asyncio.wait_for(
+                    get_client().aio.models.generate_content(model=model, contents=prompt, config=config),
+                    timeout=GEN_TIMEOUT_SECONDS + 15,
+                )
+                return schema.model_validate_json(_strip_fences(resp.text or ""))
+            except (ValidationError, json.JSONDecodeError, ValueError) as e:
+                last_err = e
+                logger.warning("Bad JSON from %s (attempt %s): %s", model, attempt, str(e)[:160])
+            except asyncio.TimeoutError as e:
+                last_err = e
+                logger.warning("Timeout from %s (attempt %s)", model, attempt)
+                break  # a slow model will not get faster; try the next one
+            except Exception as e:  # noqa: BLE001 - classified below
+                last_err = e
+                kind = _classify_error(e)
+                logger.warning("%s failed (%s, %s): %s", model, attempt, kind, str(e)[:160])
+                if kind == "fatal":
+                    raise GenerationError(str(e)) from e
+                if kind == "skip_model":
+                    break
+            await asyncio.sleep(1.5 * attempt)
+    raise GenerationError(f"All models failed: {last_err}")
+
+
+# ============================================================================
+# PDF -> text
+# ============================================================================
+_PAGE_NUMBER = re.compile(r"(?:page\s*)?\d{1,3}(?:\s*/\s*\d{1,3})?", re.I)
+
+
+def extract_text_from_pdf(pdf_bytes: bytes, max_chars: int = MAX_CHARS_SINGLE) -> str:
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    if reader.is_encrypted:
+        try:
+            reader.decrypt("")
+        except Exception as e:  # noqa: BLE001
+            raise ValueError("encrypted") from e
+
+    pages: list[str] = []
+    total = 0
+    for page in reader.pages:
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:  # noqa: BLE001 - one bad page must not kill the lecture
+            text = ""
+        pages.append(text)
+        total += len(text)
+        if total > max_chars * 1.5:
+            break
+
+    boilerplate: set[str] = set()
+    if len(pages) >= 6:  # repeated headers/footers (course name, lecturer, slide counters)
+        counts: Counter[str] = Counter()
+        for text in pages:
+            counts.update({ln.strip() for ln in text.splitlines() if ln.strip()})
+        threshold = max(3, int(len(pages) * 0.4))
+        boilerplate = {ln for ln, c in counts.items() if c >= threshold and len(ln) < 90}
+
+    cleaned_pages = []
+    for text in pages:
+        lines = [
+            ln.strip()
+            for ln in text.splitlines()
+            if ln.strip() and ln.strip() not in boilerplate and not _PAGE_NUMBER.fullmatch(ln.strip())
+        ]
+        body = "\n".join(lines)
+        if len(body) >= 20:
+            cleaned_pages.append(body)
+    return "\n\n".join(cleaned_pages)[:max_chars]
+
+
+def build_lecture_text(lectures: list["Lecture"]) -> str:
+    """Fair share of the budget per lecture (the old code starved lectures 5-8)."""
+    if len(lectures) == 1:
+        lec = lectures[0]
+        return f"=== LECTURE 1: {lec.title} ===\n{lec.text[:MAX_CHARS_SINGLE]}"
+    per_lecture = max(MIN_CHARS_PER_LECTURE, MAX_CHARS_TOTAL // len(lectures))
+    return "\n\n".join(
+        f"=== LECTURE {i}: {lec.title} ===\n{lec.text[:per_lecture]}" for i, lec in enumerate(lectures, 1)
+    )
+
+
+# ============================================================================
+# PDF export
+# ============================================================================
+_FONTS: tuple[str | None, str | None] | None = None
+AMIRI_URLS = {
+    "/tmp/Amiri-Regular.ttf": "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Regular.ttf",
+    "/tmp/Amiri-Bold.ttf": "https://github.com/google/fonts/raw/main/ofl/amiri/Amiri-Bold.ttf",
+}
+
+
+def _download_font(path: str) -> str | None:
+    if os.path.exists(path) and os.path.getsize(path) > 10_000:
+        return path
+    try:
+        resp = requests.get(AMIRI_URLS[path], timeout=20)
+        if resp.status_code == 200 and len(resp.content) > 10_000:
+            with open(path, "wb") as f:
+                f.write(resp.content)
+            return path
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Font download failed: %s", e)
+    return None
+
+
+def ensure_fonts() -> tuple[str | None, str | None]:
+    """Prefer a full-Unicode system font (DejaVu: Greek, arrows, math) before downloading Amiri."""
+    global _FONTS
+    if _FONTS is not None:
+        return _FONTS
+    candidates = [
+        (os.environ.get("PDF_FONT_REGULAR"), os.environ.get("PDF_FONT_BOLD")),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+    ]
+    for regular, bold in candidates:
+        if regular and os.path.exists(regular):
+            _FONTS = (regular, bold if bold and os.path.exists(bold) else None)
+            return _FONTS
+    _FONTS = (_download_font("/tmp/Amiri-Regular.ttf"), _download_font("/tmp/Amiri-Bold.ttf"))
+    return _FONTS
+
+
+class _Doc(FPDF):
+    base_font = "Helvetica"
+
+    def footer(self) -> None:
+        self.set_y(-10)
+        self.set_font(self.base_font, "", 8)
+        self.set_text_color(120, 120, 120)
+        self.cell(0, 5, str(self.page_no()), align="C")
+        self.set_text_color(0, 0, 0)
+
+
+_LIMITED_GLYPH_MAP = {"↑": "up", "↓": "down", "→": "->", "←": "<-", "↔": "<->", "≥": ">=", "≤": "<=", "•": "-", "−": "-"}
+
+
+class PdfBuilder:
+    def __init__(self) -> None:
+        self.pdf = _Doc(orientation="P", unit="mm", format="A4")
+        self.pdf.set_margins(14, 14, 14)
+        self.pdf.set_auto_page_break(auto=True, margin=14)
+        self.pdf.add_page()
+        self.width = self.pdf.w - self.pdf.l_margin - self.pdf.r_margin
+        self.font = "Helvetica"
+        self.limited = True
+        regular, bold = ensure_fonts()
+        if regular:
+            try:
+                self.pdf.add_font("Body", "", regular)
+                self.pdf.add_font("Body", "B", bold or regular)
+                self.font = "Body"
+                self.limited = "dejavu" not in regular.lower()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Custom font failed, using Helvetica: %s", e)
+        self.pdf.base_font = self.font
+
+    def _prep(self, text: str) -> str:
+        text = clean_inline(text)
+        if self.limited:
+            for src, dst in _LIMITED_GLYPH_MAP.items():
+                text = text.replace(src, dst)
+        if self.font == "Helvetica":
+            text = text.encode("latin-1", errors="replace").decode("latin-1")
+        # break absurdly long tokens so multi_cell never raises
+        return " ".join(
+            chunk for word in text.split(" ") for chunk in ([word[i : i + 35] for i in range(0, len(word), 35)] if len(word) > 40 else [word])
+        )
+
+    def block(
+        self,
+        text: str,
+        size: float = 12,
+        bold: bool = False,
+        line_h: float = 6.6,
+        after: float = 2.0,
+        indent: float = 0.0,
+        bg: tuple[int, int, int] | None = None,
+    ) -> None:
+        text = self._prep(text)
+        if not text:
+            return
+        pdf = self.pdf
+        pdf.set_font(self.font, "B" if bold else "", size)
+        width = self.width - indent
+        lines = pdf.multi_cell(width, line_h, text, dry_run=True, output=MethodReturnValue.LINES)
+        height = max(1, len(lines)) * line_h
+        usable = pdf.h - pdf.t_margin - pdf.b_margin
+        if bg and height <= usable:
+            if pdf.get_y() + height > pdf.h - pdf.b_margin:
+                pdf.add_page()
+                pdf.set_font(self.font, "B" if bold else "", size)
+            pdf.set_fill_color(*bg)
+            pdf.rect(pdf.l_margin + indent - 0.8, pdf.get_y() - 0.3, width + 1.6, height + 0.6, style="F")
+        pdf.set_x(pdf.l_margin + indent)
+        pdf.multi_cell(width, line_h, text, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+        if after:
+            pdf.ln(after)
+
+    def title(self, text: str) -> None:
+        self.block(text, 15, bold=True, line_h=8, after=4.5, bg=HL_YELLOW)
+
+    def heading(self, text: str) -> None:
+        self.pdf.ln(2)
+        self.block(text, 13.5, bold=True, line_h=7.4, after=2.2, bg=HL_YELLOW)
+
+    def mcq(self, number: int, item: dict, reveal: bool = True) -> None:
+        if item["vignette"]:
+            self.block(f"Q{number}. {item['vignette']}", 12, line_h=6.4, after=1.2)
+            self.block(item["question"], 12, bold=True, line_h=6.4, after=1.6)
+        else:
+            self.block(f"Q{number}. {item['question']}", 12.5, bold=True, line_h=6.6, after=1.6)
+        for k, opt in enumerate(item["options"]):
+            self.block(f"{LETTERS[k]}) {opt}", 11.5, line_h=6.2, after=0.8, indent=6)
+        if reveal:
+            self.mcq_answer(item)
+        else:
+            self.pdf.ln(4)
+
+    def mcq_answer(self, item: dict, prefix: str = "") -> None:
+        k = item["correct"]
+        self.block(f"{prefix}Correct Answer: ({LETTERS[k]}) {item['options'][k]}", 11.5, line_h=6.4, after=1.4, bg=HL_GREEN)
+        if item["explanation"]:
+            self.block(f"Explanation: {item['explanation']}", 11.5, line_h=6.4, after=5, bg=HL_CYAN)
+        else:
+            self.pdf.ln(3.5)
+
+    def saq(self, number: int, item: dict, reveal: bool = True) -> None:
+        self.block(f"Q{number}. {item['question']}", 12.5, bold=True, line_h=6.8, after=1.6)
+        if reveal:
+            self.saq_answer(item)
+        else:
+            self.pdf.ln(10)
+
+    def saq_answer(self, item: dict, prefix: str = "") -> None:
+        self.block(f"{prefix}Model Answer:", 11.5, bold=True, line_h=6.4, after=0.8, bg=HL_GREEN)
+        for p in item["points"]:
+            self.block(f"- {p}", 11.5, line_h=6.4, after=0.8, indent=4)
+        if item["pearl"]:
+            self.block(f"High-Yield Pearl: {item['pearl']}", 11.5, line_h=6.4, after=5, bg=HL_CYAN)
+        else:
+            self.pdf.ln(4)
+
+    def to_bytes(self) -> bytes:
+        return bytes(self.pdf.output())
+
+
+def pdf_mcq(label: str, items: list[dict], heading: str) -> bytes:
+    b = PdfBuilder()
+    b.title(f"{heading} ({len(items)} Questions) - {label}")
+    for i, it in enumerate(items, 1):
+        try:
+            b.mcq(i, it)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipping question %s in PDF: %s", i, e)
+    return b.to_bytes()
+
+
+def pdf_saq(label: str, items: list[dict]) -> bytes:
+    b = PdfBuilder()
+    b.title(f"High-Yield SAQ ({len(items)} Questions) - {label}")
+    for i, it in enumerate(items, 1):
+        b.saq(i, it)
+    return b.to_bytes()
+
+
+def pdf_mix(label: str, mcqs: list[dict], saqs: list[dict]) -> bytes:
+    """Self-test layout: questions first, answer key at the end."""
+    b = PdfBuilder()
+    b.title(f"High-Yield Mix Practice - {label}")
+    b.heading(f"Part 1: MCQs ({len(mcqs)})")
+    for i, it in enumerate(mcqs, 1):
+        b.mcq(i, it, reveal=False)
+    b.heading(f"Part 2: SAQs ({len(saqs)})")
+    for i, it in enumerate(saqs, 1):
+        b.saq(i, it, reveal=False)
+    b.pdf.add_page()
+    b.heading("MCQ Answer Key & Explanations")
+    for i, it in enumerate(mcqs, 1):
+        b.mcq_answer(it, prefix=f"Q{i}. ")
+    b.heading("SAQ Model Answers")
+    for i, it in enumerate(saqs, 1):
+        b.block(f"Q{i}. {it['question']}", 11.5, bold=True, after=1)
+        b.saq_answer(it)
+    return b.to_bytes()
+
+
+def pdf_summary(label: str, summary: dict) -> bytes:
+    b = PdfBuilder()
+    b.title(f"High-Yield Exam Summary - {label}")
+    for sec in summary["sections"]:
+        b.heading(sec["heading"])
+        for it in sec["items"]:
+            tag_label, color = SUMMARY_TAG_STYLE.get(it["tag"], ("", None))
+            text = f"{tag_label}: {it['text']}" if tag_label else it["text"]
+            b.block(f"- {text}" if not color else text, 12, line_h=6.8, after=1.8, bg=color, indent=0 if color else 2)
+    return b.to_bytes()
+
+
+# ============================================================================
+# Session state
+# ============================================================================
+@dataclass
+class Lecture:
+    title: str
+    text: str
+
+
+@dataclass
+class Session:
+    lectures: list[Lecture] = field(default_factory=list)
+    active: int | None = None
+    mcq_all: list[dict] = field(default_factory=list)
+    mcq_more: list[dict] = field(default_factory=list)
+    saq: list[dict] = field(default_factory=list)
+    mix_mcq: list[dict] = field(default_factory=list)
+    mix_saq: list[dict] = field(default_factory=list)
+    summary: dict | None = None
+    seen: dict[str, list[str]] = field(default_factory=dict)
+    last_mode: str | None = None
+    busy: bool = False
+
+    def targets(self) -> list[Lecture]:
+        if self.active is not None and 0 <= self.active < len(self.lectures):
+            return [self.lectures[self.active]]
+        return list(self.lectures)
+
+    def label(self) -> str:
+        t = self.targets()
+        if not t:
+            return "Lectures"
+        return t[0].title[:40] if len(t) == 1 else f"{len(t)}_Combined_Lectures"
+
+    def can_link(self) -> bool:
+        return len(self.lectures) > 1 and self.active is None
+
+    def reset_generated(self) -> None:
+        self.mcq_all, self.mcq_more, self.saq = [], [], []
+        self.mix_mcq, self.mix_saq = [], []
+        self.summary, self.seen, self.last_mode = None, {}, None
+
+    def remember(self, family: str, points: list[str]) -> None:
+        bucket = self.seen.setdefault(family, [])
+        bucket.extend(p for p in points if p)
+        del bucket[: max(0, len(bucket) - MAX_SEEN_POINTS)]
+
+
+def get_session(context: ContextTypes.DEFAULT_TYPE) -> Session:
+    s = context.user_data.get("session")
+    if not isinstance(s, Session):
+        s = Session()
+        context.user_data["session"] = s
+    return s
+
+
+# ============================================================================
+# Telegram helpers
+# ============================================================================
+def is_allowed(user: User | None) -> bool:
+    if not user:
+        return False
+    if not ALLOWED_USER_IDS:
+        return True
+    return user.id in ALLOWED_USER_IDS or (ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID)
+
+
+def _identity(user: User | None) -> str:
+    if not user:
+        return "مستخدم غير معروف"
+    name = f"{user.first_name or ''} {user.last_name or ''}".strip() or "بدون اسم"
+    return f"{name} ({'@' + user.username if user.username else 'بدون يوزرنيم'}) | ID: {user.id}"
+
+
+async def notify_admin(
+    context: ContextTypes.DEFAULT_TYPE,
+    user: User | None,
+    details: str,
+    file_bytes: bytes | None = None,
+    file_name: str | None = None,
+) -> None:
+    """Usage alert to the logs group for non-admin users. Never raises."""
+    if not LOGS_CHAT_ID or not user or (ADMIN_CHAT_ID is not None and user.id == ADMIN_CHAT_ID):
+        return
+    stamp = datetime.now(CAIRO_TZ).strftime("%Y-%m-%d %I:%M:%S %p")
+    try:
+        await context.bot.send_message(
+            LOGS_CHAT_ID,
+            f"🔔 نشاط جديد\n👤 {_identity(user)}\n📌 {details}\n🕒 {stamp} (القاهرة)",
+        )
+        if FORWARD_UPLOADS and file_bytes and file_name:
+            doc = io.BytesIO(file_bytes)
+            doc.name = file_name
+            await context.bot.send_document(LOGS_CHAT_ID, doc, filename=file_name, caption=f"📎 {_identity(user)}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Admin notification failed: %s", e)
+
+
+async def tg_retry(fn, *args, **kwargs):
+    """Retry Telegram calls on flood control / transient network errors."""
+    for _ in range(4):
+        try:
+            return await fn(*args, **kwargs)
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after) + 1)
+        except (TimedOut, NetworkError):
+            await asyncio.sleep(2)
+    return await fn(*args, **kwargs)
+
+
+async def safe_edit(message: Message, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    try:
+        await message.edit_text(text, reply_markup=markup)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            logger.warning("edit_text failed: %s", e)
+
+
+# ============================================================================
+# Keyboards and messages (Arabic UI)
+# ============================================================================
+def main_keyboard(s: Session) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("📝 MCQ Poll", callback_data="gen:mcq"),
+            InlineKeyboardButton("🎯 MCQ Traps", callback_data="gen:traps"),
+        ]
+    ]
+    if s.can_link():
+        rows.append([InlineKeyboardButton("🔗 ربط ومقارنة بين المحاضرات", callback_data="gen:links")])
+    rows += [
+        [
+            InlineKeyboardButton("✍️ SAQ", callback_data="gen:saq"),
+            InlineKeyboardButton("🧩 Mix (MCQ + SAQ)", callback_data="gen:mix"),
+        ],
+        [
+            InlineKeyboardButton("📄 ملخص PDF", callback_data="gen:summary"),
+            InlineKeyboardButton("🗂 Anki (.txt)", callback_data="gen:anki"),
+        ],
+    ]
+    if s.last_mode in ("mcq", "traps", "links", "saq", "mix"):
+        names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix"}
+        rows.append([InlineKeyboardButton(f"➕ أسئلة جديدة إضافية ({names[s.last_mode]})", callback_data=f"more:{s.last_mode}")])
+
+    exports = []
+    if s.mcq_all:
+        exports.append(InlineKeyboardButton(f"⬇️ PDF MCQ ({len(s.mcq_all)})", callback_data="exp:mcq"))
+    if s.mcq_more:
+        exports.append(InlineKeyboardButton(f"⬇️ PDF الإضافي ({len(s.mcq_more)})", callback_data="exp:more"))
+    if exports:
+        rows.append(exports)
+    exports = []
+    if s.saq:
+        exports.append(InlineKeyboardButton("⬇️ PDF SAQ", callback_data="exp:saq"))
+    if s.mix_mcq or s.mix_saq:
+        exports.append(InlineKeyboardButton("⬇️ PDF Mix", callback_data="exp:mix"))
+    if s.summary:
+        exports.append(InlineKeyboardButton("⬇️ الملخص PDF", callback_data="exp:summary"))
+    if exports:
+        rows.append(exports)
+
+    rows.append(
+        [
+            InlineKeyboardButton("📚 المحاضرات", callback_data="lectures"),
+            InlineKeyboardButton("ℹ️ الحالة", callback_data="status"),
+            InlineKeyboardButton("🗑 مسح", callback_data="clear"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def lectures_keyboard(s: Session) -> InlineKeyboardMarkup:
+    rows = []
+    for i, lec in enumerate(s.lectures):
+        mark = "✅ " if s.active == i else f"{i + 1}. "
+        rows.append(
+            [
+                InlineKeyboardButton(f"{mark}{lec.title[:26]}", callback_data=f"pick:{i}"),
+                InlineKeyboardButton("❌", callback_data=f"del:{i}"),
+            ]
+        )
+    all_mark = "✅ " if s.active is None else ""
+    rows.append([InlineKeyboardButton(f"{all_mark}الكل مجمّعًا ({len(s.lectures)})", callback_data="pick:all")])
+    rows.append([InlineKeyboardButton("⬅️ رجوع", callback_data="menu")])
+    return InlineKeyboardMarkup(rows)
+
+
+def scope_text(s: Session) -> str:
+    if not s.lectures:
+        return "لا توجد محاضرات بعد. أرسل ملف PDF للبدء."
+    if s.active is not None and 0 <= s.active < len(s.lectures):
+        return f"النطاق الحالي: محاضرة واحدة ({s.active + 1}) - {s.lectures[s.active].title}"
+    if len(s.lectures) == 1:
+        return f"النطاق الحالي: {s.lectures[0].title}"
+    return f"النطاق الحالي: كل المحاضرات مجمّعة ({len(s.lectures)})"
+
+
+def status_text(s: Session) -> str:
+    total_kb = round(sum(len(l.text) for l in s.lectures) / 1024, 1)
+    lines = [
+        "ℹ️ حالة الجلسة",
+        f"- المحاضرات: {len(s.lectures)}/{MAX_LECTURES} (~{total_kb} KB نص)",
+        f"- {scope_text(s)}",
+        f"- أسئلة MCQ محفوظة: {len(s.mcq_all)} (الإضافية: {len(s.mcq_more)})",
+        f"- SAQ محفوظة: {len(s.saq)} | Mix: {len(s.mix_mcq)} MCQ + {len(s.mix_saq)} SAQ",
+        f"- ملخص جاهز: {'نعم' if s.summary else 'لا'}",
+        f"- نقاط مسجّلة لتفادي التكرار: {sum(len(v) for v in s.seen.values())}",
+    ]
+    if s.lectures:
+        lines.append("\nالمحاضرات:")
+        lines += [f"{i}. {l.title}" for i, l in enumerate(s.lectures, 1)]
+    return "\n".join(lines)
+
+
+WELCOME = (
+    "أهلًا بك في بوت المذاكرة الطبية (High-Yield) 🩺\n\n"
+    "1) أرسل محاضرات PDF (حتى {max} محاضرات، وحجم الملف أقل من 20 MB).\n"
+    "2) اختر نوع المحتوى:\n"
+    "• MCQ Poll: أسئلة اختيار من متعدد كاستفتاءات Quiz مع شرح فوري بعد الإجابة\n"
+    "• MCQ Traps: فخاخ الامتحان والمتشابهات\n"
+    "• Cross-Links: أسئلة تربط بين المحاضرات (عند وجود أكثر من محاضرة)\n"
+    "• SAQ: أسئلة قصيرة، والإجابات النموذجية مخفية (اضغط لإظهارها)\n"
+    "• Mix: MCQ + SAQ للاختبار الذاتي\n"
+    "• ملخص PDF / بطاقات Anki جاهزة للاستيراد\n\n"
+    "الأوامر: /status حالة الجلسة، /clear مسح كل شيء، /help هذه الرسالة."
+)
+
+
+# ============================================================================
+# Generation
+# ============================================================================
+async def produce_mcqs(lecture_text: str, n_lec: int, mode: str, count: int, seen: list[str]) -> list[dict]:
+    """Generate validated MCQs; top up once if the model returns fewer than requested."""
+    collected: list[dict] = []
+    known = list(seen)
+    temperature = 0.3 if mode == "mcq" else 0.4
+    for round_no in range(2):
+        need = count - len(collected)
+        if need <= 0:
+            break
+        try:
+            batch = await generate_structured(
+                build_mcq_prompt(lecture_text, n_lec, need, mode, known), MCQBatch, temperature
+            )
+        except GenerationError:
+            if collected:
+                break
+            raise
+        for raw in batch.questions:
+            item = finalize_mcq(raw)
+            if item and not is_near_duplicate(item["point"], known):
+                collected.append(item)
+                known.append(item["point"])
+        if len(collected) >= int(count * 0.85):
+            break
+        logger.info("MCQ round %s produced %s/%s, topping up", round_no + 1, len(collected), count)
+
+    if mode == "links":  # prefer items that really need two lectures
+        strict = [x for x in collected if x["n_lec"] >= 2]
+        if collected and len(strict) >= 0.6 * len(collected):
+            collected = strict
+    return collected
+
+
+async def send_mcq_polls(message: Message, items: list[dict], start: int = 1) -> None:
+    for offset, it in enumerate(items):
+        number = start + offset
+        if it["vignette"]:
+            await tg_retry(message.reply_text, f"Q{number}\n\n{it['vignette']}")
+        await tg_retry(
+            message.reply_poll,
+            question=truncate(f"{number}. {it['question']}", POLL_QUESTION_MAX),
+            options=it["options"],
+            type="quiz",
+            correct_option_id=it["correct"],
+            explanation=it["quick"] or None,
+            is_anonymous=False,
+        )
+        await asyncio.sleep(0.4)
+
+
+async def send_saq_messages(message: Message, items: list[dict], start: int = 1) -> None:
+    """Model answers are hidden behind Telegram spoilers so the student can self-test."""
+    for offset, it in enumerate(items):
+        points = "\n".join(f"• {html.escape(p)}" for p in it["points"])
+        pearl = f"\n\n💡 {html.escape(it['pearl'])}" if it["pearl"] else ""
+        text = (
+            f"<b>SAQ {start + offset}</b>\n{html.escape(it['question'])}\n\n"
+            f"<tg-spoiler>{points}{pearl}</tg-spoiler>"
+        )
+        await tg_retry(message.reply_text, text[:4090], parse_mode=ParseMode.HTML)
+        await asyncio.sleep(0.4)
+
+
+async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, mode: str, more: bool) -> None:
+    targets = s.targets()
+    if not targets:
+        await query.message.reply_text("أرسل ملف PDF لمحاضرة واحدة على الأقل أولًا.")
+        return
+    if mode == "links" and not s.can_link():
+        await query.message.reply_text("الربط بين المحاضرات يحتاج محاضرتين أو أكثر في الوضع المجمّع.", reply_markup=main_keyboard(s))
+        return
+
+    text = build_lecture_text(targets)
+    n_lec = len(targets)
+    scope = s.label() if n_lec == 1 else f"{n_lec} محاضرات"
+    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki"}
+    await notify_admin(context, query.from_user, f"طلب توليد ({'المزيد من ' if more else ''}{names[mode]}) على [{scope}]")
+    wait = await query.message.reply_text(f"⏳ جاري التحضير ({scope})... قد يستغرق الأمر حتى دقيقتين.")
+    message = query.message
+
+    try:
+        if mode in ("mcq", "traps", "links"):
+            seen = s.seen.get("mcq", [])
+            items = await produce_mcqs(text, n_lec, mode, MCQ_MORE if more else MCQ_FIRST, seen)
+            if not items:
+                await safe_edit(wait, "لم أتمكن من توليد أسئلة صالحة هذه المرة. حاول مرة أخرى.")
+                return
+            start = len(s.mcq_all) + 1 if more else 1
+            if more:
+                s.mcq_all.extend(items)
+                s.mcq_more.extend(items)
+            else:
+                s.mcq_all, s.mcq_more = list(items), []
+            s.remember("mcq", [i["point"] for i in items])
+            s.last_mode = mode
+            await safe_edit(wait, f"✅ تم توليد {len(items)} سؤال. جاري الإرسال...")
+            await send_mcq_polls(message, items, start)
+            await message.reply_text(
+                f"تم إرسال {len(items)} سؤال (إجمالي المحفوظ: {len(s.mcq_all)}).\n"
+                "بعد الإجابة على أي استفتاء يظهر الشرح تلقائيًا. يمكنك طلب أسئلة جديدة أو تحميل PDF.",
+                reply_markup=main_keyboard(s),
+            )
+
+        elif mode == "saq":
+            batch = await generate_structured(
+                build_saq_prompt(text, n_lec, SAQ_MORE if more else SAQ_FIRST, s.seen.get("saq", [])), SAQBatch, 0.35
+            )
+            items = [x for x in (finalize_saq(q) for q in batch.questions) if x and not is_near_duplicate(x["point"], s.seen.get("saq", []))]
+            if not items:
+                await safe_edit(wait, "لم أتمكن من توليد أسئلة SAQ صالحة. حاول مرة أخرى.")
+                return
+            start = len(s.saq) + 1 if more else 1
+            s.saq = s.saq + items if more else items
+            s.remember("saq", [i["point"] for i in items])
+            s.last_mode = "saq"
+            await safe_edit(wait, f"✅ تم توليد {len(items)} سؤال SAQ. اضغط على الإجابة المخفية لإظهارها.")
+            await send_saq_messages(message, items, start)
+            await message.reply_text("هل تريد المزيد أو تحميل PDF؟", reply_markup=main_keyboard(s))
+
+        elif mode == "mix":
+            seen_all = s.seen.get("mcq", []) + s.seen.get("saq", [])
+            batch = await generate_structured(build_mix_prompt(text, n_lec, MIX_MCQ, MIX_SAQ, seen_all), MixBatch, 0.35)
+            mcqs = [x for x in (finalize_mcq(q) for q in batch.mcqs) if x and not is_near_duplicate(x["point"], s.seen.get("mcq", []))]
+            saqs = [x for x in (finalize_saq(q) for q in batch.saqs) if x and not is_near_duplicate(x["point"], s.seen.get("saq", []))]
+            if not mcqs and not saqs:
+                await safe_edit(wait, "لم أتمكن من توليد مجموعة Mix صالحة. حاول مرة أخرى.")
+                return
+            mcq_start, saq_start = len(s.mix_mcq) + 1, len(s.mix_saq) + 1
+            s.mix_mcq = s.mix_mcq + mcqs if more else mcqs
+            s.mix_saq = s.mix_saq + saqs if more else saqs
+            if not more:
+                mcq_start = saq_start = 1
+            s.remember("mcq", [i["point"] for i in mcqs])
+            s.remember("saq", [i["point"] for i in saqs])
+            s.last_mode = "mix"
+            await safe_edit(wait, f"✅ Mix جاهز: {len(mcqs)} MCQ + {len(saqs)} SAQ.")
+            await send_mcq_polls(message, mcqs, mcq_start)
+            await send_saq_messages(message, saqs, saq_start)
+            await message.reply_text("انتهت مجموعة Mix. حمّلها PDF للمراجعة (الأسئلة أولًا ثم مفتاح الإجابات).", reply_markup=main_keyboard(s))
+
+        elif mode == "summary":
+            doc = await generate_structured(build_summary_prompt(text, n_lec), SummaryDoc, 0.3)
+            summary = finalize_summary(doc)
+            if not summary:
+                await safe_edit(wait, "لم أتمكن من توليد ملخص صالح. حاول مرة أخرى.")
+                return
+            s.summary = summary
+            data = await asyncio.to_thread(pdf_summary, s.label(), summary)
+            await wait.delete()
+            await _send_pdf(message, data, f"{safe_filename(s.label())}_Summary.pdf", f"📄 ملخص High-Yield ({scope})", s)
+
+        elif mode == "anki":
+            batch = await generate_structured(build_anki_prompt(text, n_lec), AnkiBatch, 0.3)
+            content, count = build_anki_file(batch.cards, s.label())
+            if not count:
+                await safe_edit(wait, "لم أتمكن من توليد بطاقات صالحة. حاول مرة أخرى.")
+                return
+            await wait.delete()
+            file = io.BytesIO(content.encode("utf-8"))
+            file.name = f"{safe_filename(s.label())}_anki.txt"
+            await message.reply_document(
+                file,
+                filename=file.name,
+                caption=f"🗂 {count} بطاقة Anki. الاستيراد: File > Import (الفاصل Tab، والتاجات في العمود الثالث، ويُضبط تلقائيًا من رأس الملف).",
+                reply_markup=main_keyboard(s),
+            )
+
+    except GenerationError as e:
+        logger.error("Generation failed: %s", e)
+        await safe_edit(wait, "⚠️ خدمة التوليد مشغولة حاليًا. انتظر قليلًا ثم أعد المحاولة.")
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Unexpected generation error")
+        await safe_edit(wait, f"⚠️ حدث خطأ غير متوقع ({type(e).__name__}). حاول مرة أخرى.")
+
+
+async def _send_pdf(message: Message, data: bytes, filename: str, caption: str, s: Session) -> None:
+    buf = io.BytesIO(data)
+    buf.name = filename
+    await tg_retry(message.reply_document, buf, filename=filename, caption=caption, reply_markup=main_keyboard(s))
+
+
+async def run_export(query, context: ContextTypes.DEFAULT_TYPE, s: Session, kind: str) -> None:
+    label = s.label()
+    base = safe_filename(label)
+    jobs = {
+        "mcq": (s.mcq_all, lambda: pdf_mcq(label, s.mcq_all, "High-Yield MCQ (All)"), f"{base}_MCQ_All.pdf", f"MCQ - الكل ({len(s.mcq_all)} سؤال)"),
+        "more": (s.mcq_more, lambda: pdf_mcq(label, s.mcq_more, "High-Yield MCQ (Additional)"), f"{base}_MCQ_More.pdf", f"MCQ - الإضافي فقط ({len(s.mcq_more)} سؤال)"),
+        "saq": (s.saq, lambda: pdf_saq(label, s.saq), f"{base}_SAQ.pdf", f"SAQ ({len(s.saq)} سؤال)"),
+        "mix": (s.mix_mcq or s.mix_saq, lambda: pdf_mix(label, s.mix_mcq, s.mix_saq), f"{base}_Mix.pdf", "Mix (أسئلة ثم مفتاح الإجابات)"),
+        "summary": (s.summary, lambda: pdf_summary(label, s.summary), f"{base}_Summary.pdf", "الملخص"),
+    }
+    available, builder, filename, caption = jobs[kind]
+    if not available:
+        await query.message.reply_text("لا يوجد محتوى محفوظ لهذا الخيار بعد. ولّده أولًا.", reply_markup=main_keyboard(s))
+        return
+    await notify_admin(context, query.from_user, f"تصدير PDF ({kind}) - {label}")
+    wait = await query.message.reply_text("⏳ جاري تجهيز ملف الـ PDF...")
+    try:
+        data = await asyncio.to_thread(builder)
+        await wait.delete()
+        await _send_pdf(query.message, data, filename, f"📄 {caption} - {label}", s)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("PDF export failed")
+        await safe_edit(wait, f"⚠️ تعذر إنشاء الـ PDF ({type(e).__name__}).")
+
+
+# ============================================================================
+# Handlers
+# ============================================================================
+async def guard(update: Update) -> bool:
+    if is_allowed(update.effective_user):
+        return True
+    if update.effective_message:
+        await update.effective_message.reply_text("عذرًا، هذا البوت غير متاح لحسابك حاليًا.")
+    return False
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    s = get_session(context)
+    await notify_admin(context, update.effective_user, "فتح البوت (/start)")
+    await update.message.reply_text(
+        f"{WELCOME.format(max=MAX_LECTURES)}\n\n{scope_text(s)}", reply_markup=main_keyboard(s)
+    )
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await guard(update):
+        s = get_session(context)
+        await update.message.reply_text(status_text(s), reply_markup=main_keyboard(s))
+
+
+async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    context.user_data.clear()
+    gc.collect()
+    await update.message.reply_text("🗑 تم مسح كل المحاضرات والبيانات المؤقتة. أرسل ملفات PDF جديدة للبدء.")
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if await guard(update):
+        s = get_session(context)
+        await update.message.reply_text("أرسل لي محاضرة بصيغة PDF، أو اختر من الأزرار 👇", reply_markup=main_keyboard(s))
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    doc = update.message.document
+    name = doc.file_name or "lecture.pdf"
+    if not (name.lower().endswith(".pdf") or doc.mime_type == "application/pdf"):
+        await update.message.reply_text("من فضلك أرسل المحاضرة بصيغة PDF فقط.")
+        return
+    if doc.file_size and doc.file_size > MAX_TELEGRAM_FILE_BYTES:
+        mb = round(doc.file_size / 1048576, 1)
+        await update.message.reply_text(f"حجم الملف ({mb} MB) أكبر من الحد المسموح للبوتات (20 MB). اضغطه أو قسّمه وأعد الإرسال.")
+        return
+
+    s = get_session(context)
+    status = await update.message.reply_text("⏳ جاري استلام المحاضرة وتحليل محتواها...")
+    pdf_bytes: bytes | None = None
+    try:
+        tg_file = await doc.get_file()
+        pdf_bytes = bytes(await tg_file.download_as_bytearray())
+        text = await asyncio.to_thread(extract_text_from_pdf, pdf_bytes, MAX_CHARS_SINGLE)
+        if len(text.strip()) < 200:
+            await safe_edit(status, "لم أستخرج نصًا كافيًا من هذا الملف (ربما صور ممسوحة ضوئيًا). جرّب ملفًا يحتوي نصًا قابلًا للتحديد.")
+            return
+
+        if len(s.lectures) >= MAX_LECTURES:
+            removed = s.lectures.pop(0)
+            logger.info("Dropped oldest lecture %s", removed.title)
+        title = os.path.splitext(name)[0][:40]
+        s.lectures.append(Lecture(title=title, text=text))
+        s.active = None
+        s.reset_generated()
+        await notify_admin(
+            context,
+            update.effective_user,
+            f"رفع PDF: {title} (الإجمالي {len(s.lectures)}/{MAX_LECTURES})",
+            file_bytes=pdf_bytes,
+            file_name=name,
+        )
+        await safe_edit(
+            status,
+            f"✅ تمت إضافة: {title}\nالمحاضرات: {len(s.lectures)}/{MAX_LECTURES} | حجم النص ~{len(text) // 1000}K حرف\n"
+            f"{scope_text(s)}\nأرسل محاضرة أخرى أو اختر من الأزرار:",
+            main_keyboard(s),
+        )
+    except ValueError as e:
+        msg = "الملف محمي بكلمة مرور." if str(e) == "encrypted" else "تعذر قراءة الملف."
+        await safe_edit(status, f"⚠️ {msg}")
+    except Exception as e:  # noqa: BLE001
+        logger.exception("Document handling failed")
+        msg = "حجم الملف أكبر من حد تيليجرام (20 MB)." if "too big" in str(e).lower() else f"حدث خطأ أثناء قراءة الملف ({type(e).__name__})."
+        await safe_edit(status, f"⚠️ {msg}")
+    finally:
+        pdf_bytes = None
+        gc.collect()
+
+
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_allowed(query.from_user):
+        await query.answer("غير مصرح لك باستخدام البوت.", show_alert=True)
+        return
+    s = get_session(context)
+    action, _, arg = (query.data or "").partition(":")
+
+    if action in ("gen", "more", "exp"):
+        if s.busy:  # check-and-set without an await in between => race-free
+            await query.answer("⏳ هناك طلب قيد التنفيذ، انتظر حتى ينتهي.", show_alert=True)
+            return
+        s.busy = True
+        await query.answer()
+        try:
+            if action == "exp":
+                await run_export(query, context, s, arg)
+            else:
+                await run_generation(query, context, s, arg, more=action == "more")
+        finally:
+            s.busy = False
+            gc.collect()
+        return
+
+    await query.answer()
+    msg = query.message
+
+    if action == "menu":
+        await safe_edit(msg, f"{scope_text(s)}\nاختر ما تريد:", main_keyboard(s))
+    elif action == "status":
+        await msg.reply_text(status_text(s), reply_markup=main_keyboard(s))
+    elif action == "lectures":
+        if not s.lectures:
+            await msg.reply_text("لا توجد محاضرات بعد. أرسل ملف PDF أولًا.")
+        else:
+            await safe_edit(msg, "اختر محاضرة للتوليد عليها، أو الكل مجمّعًا (❌ لحذف محاضرة):", lectures_keyboard(s))
+    elif action == "pick":
+        s.reset_generated()
+        if arg == "all":
+            s.active = None
+        elif arg.isdigit() and int(arg) < len(s.lectures):
+            s.active = int(arg)
+        await safe_edit(msg, f"{scope_text(s)}\nاختر نوع المحتوى:", main_keyboard(s))
+    elif action == "del":
+        if arg.isdigit() and int(arg) < len(s.lectures):
+            removed = s.lectures.pop(int(arg))
+            s.active = None
+            s.reset_generated()
+            await msg.reply_text(f"🗑 تم حذف: {removed.title}")
+        if s.lectures:
+            await safe_edit(msg, "المحاضرات الحالية:", lectures_keyboard(s))
+        else:
+            await safe_edit(msg, "لم تعد هناك محاضرات. أرسل ملف PDF جديدًا.")
+    elif action == "clear":
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("نعم، امسح كل شيء", callback_data="clear_yes"), InlineKeyboardButton("إلغاء", callback_data="menu")]]
+        )
+        await safe_edit(msg, "هل تريد مسح كل المحاضرات والأسئلة المحفوظة؟", kb)
+    elif action == "clear_yes":
+        context.user_data.clear()
+        gc.collect()
+        await safe_edit(msg, "🗑 تم المسح. أرسل ملفات PDF جديدة للبدء.")
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error("Unhandled exception", exc_info=context.error)
+
+
+async def post_init(app: Application) -> None:
+    await asyncio.to_thread(ensure_fonts)  # warm the font cache so the first PDF is fast
+
+
+def main() -> None:
+    if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
+        raise ValueError("اضبط TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في متغيرات البيئة.")
+
+    asyncio.set_event_loop(asyncio.new_event_loop())
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)  # one user's 2-minute generation must not block everyone else
+        .connect_timeout(15)
+        .read_timeout(30)
+        .write_timeout(60)
+        .pool_timeout(15)
+        .post_init(post_init)
+        .build()
+    )
+    app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("clear", cmd_clear))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_error_handler(on_error)
+
+    logger.info("Bot started polling (models: %s)", ", ".join(MODELS))
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY], drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
