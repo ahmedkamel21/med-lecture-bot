@@ -16,7 +16,7 @@ Environment variables
   Anyone not in the two lists (and not the admin) is ignored silently.
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
-  PRACTICAL_CONCURRENCY=5                 parallel Gemini vision calls in practical mode (default 5)
+  PRACTICAL_CONCURRENCY=5                 parallel Gemini vision calls in practical mode (default 3)
   PRACTICAL_CROP=1|0                      crop each specimen out of its slide before sending (default 1)
 """
 from __future__ import annotations
@@ -121,7 +121,7 @@ MAX_PRACTICAL_IMAGES = 120  # hard cap per request (all sent in one go)
 MIN_IMAGE_SIDE = 150  # ignore logos / icons
 MAX_IMAGE_SIDE = 2000  # downscale big slides before storing (kept large so crops stay sharp)
 MAX_ASPECT = 5.0  # ignore banners and thin strips
-PRACTICAL_CONCURRENCY = _env_int("PRACTICAL_CONCURRENCY") or 5
+PRACTICAL_CONCURRENCY = _env_int("PRACTICAL_CONCURRENCY") or 3
 PRACTICAL_CROP = os.environ.get("PRACTICAL_CROP", "1") != "0"
 MAX_SPECIMENS_PER_IMAGE = 4
 MAX_PRACTICAL_QUESTIONS = 150
@@ -722,6 +722,16 @@ class GenerationError(Exception):
     pass
 
 
+class QuotaExhausted(GenerationError):
+    """Every model hit its (daily) Gemini quota: retrying now is pointless."""
+
+
+# model -> (monotonic time until which it is skipped, is_daily_quota)
+_COOLDOWN: dict[str, tuple[float, bool]] = {}
+DAILY_COOLDOWN_SECONDS = 1800  # re-check a daily-exhausted model every 30 minutes
+MAX_QUOTA_WAIT_SECONDS = 70  # longest single wait for a per-minute quota to reset
+
+
 _client: genai.Client | None = None
 
 
@@ -754,8 +764,30 @@ def _strip_fences(raw: str) -> str:
     return raw.strip()
 
 
+def _is_quota_error(msg: str) -> bool:
+    return any(k in msg for k in ("429", "resource_exhausted", "quota"))
+
+
+def _is_daily_quota(msg: str) -> bool:
+    return any(k in msg for k in ("perday", "per day", "daily"))
+
+
+def _retry_delay(msg: str) -> float:
+    """Seconds Gemini asks us to wait ('retry in 25.3s' / retryDelay: '25s'); default 30."""
+    m = re.search(r"retry in ([\d.]+)\s*s", msg) or re.search(r"retrydelay['\"]?\s*:\s*['\"]?([\d.]+)\s*s", msg)
+    try:
+        return min(max(float(m.group(1)), 2.0), 120.0) if m else 30.0
+    except (AttributeError, ValueError):
+        return 30.0
+
+
 async def generate_structured(prompt, schema: type[BaseModel], temperature: float = 0.4):
     """Call Gemini with a pydantic schema; fall back across models; retry transient failures.
+
+    429 handling: a model that hits its quota is put on cooldown (per-minute: the delay Gemini asks
+    for; per-day: 30 min) and the next model is tried immediately. If every model is cooling down
+    from a per-minute limit we wait for the soonest one; if all are daily-exhausted we raise
+    QuotaExhausted right away instead of hammering the API.
 
     `prompt` is a string or a list of contents/Parts (used for images in practical mode).
     """
@@ -767,30 +799,55 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
         response_schema=schema,
         max_output_tokens=32768,
     )
-    for model in MODELS:
-        for attempt in range(1, 3):
-            try:
-                resp = await asyncio.wait_for(
-                    get_client().aio.models.generate_content(model=model, contents=prompt, config=config),
-                    timeout=GEN_TIMEOUT_SECONDS + 15,
-                )
-                return schema.model_validate_json(_strip_fences(resp.text or ""))
-            except (ValidationError, json.JSONDecodeError, ValueError) as e:
-                last_err = e
-                logger.warning("Bad JSON from %s (attempt %s): %s", model, attempt, str(e)[:160])
-            except asyncio.TimeoutError as e:
-                last_err = e
-                logger.warning("Timeout from %s (attempt %s)", model, attempt)
-                break  # a slow model will not get faster; try the next one
-            except Exception as e:  # noqa: BLE001 - classified below
-                last_err = e
-                kind = _classify_error(e)
-                logger.warning("%s failed (%s, %s): %s", model, attempt, kind, str(e)[:160])
-                if kind == "fatal":
-                    raise GenerationError(str(e)) from e
-                if kind == "skip_model":
-                    break
-            await asyncio.sleep(1.5 * attempt)
+    loop = asyncio.get_running_loop()
+    for _round in range(4):
+        tried = 0
+        for model in MODELS:
+            until, _daily = _COOLDOWN.get(model, (0.0, False))
+            if until > loop.time():
+                continue
+            tried += 1
+            for attempt in range(1, 3):
+                try:
+                    resp = await asyncio.wait_for(
+                        get_client().aio.models.generate_content(model=model, contents=prompt, config=config),
+                        timeout=GEN_TIMEOUT_SECONDS + 15,
+                    )
+                    return schema.model_validate_json(_strip_fences(resp.text or ""))
+                except (ValidationError, json.JSONDecodeError, ValueError) as e:
+                    last_err = e
+                    logger.warning("Bad JSON from %s (attempt %s): %s", model, attempt, str(e)[:160])
+                except asyncio.TimeoutError as e:
+                    last_err = e
+                    logger.warning("Timeout from %s (attempt %s)", model, attempt)
+                    break  # a slow model will not get faster; try the next one
+                except Exception as e:  # noqa: BLE001 - classified below
+                    last_err = e
+                    msg = str(e).lower()
+                    if _is_quota_error(msg):
+                        daily = _is_daily_quota(msg)
+                        wait_s = DAILY_COOLDOWN_SECONDS if daily else _retry_delay(msg)
+                        _COOLDOWN[model] = (loop.time() + wait_s, daily)
+                        logger.warning("%s quota hit (%s), cooling down %.0fs", model, "daily" if daily else "per-minute", wait_s)
+                        break  # next model right away
+                    kind = _classify_error(e)
+                    logger.warning("%s failed (%s, %s): %s", model, attempt, kind, str(e)[:160])
+                    if kind == "fatal":
+                        raise GenerationError(str(e)) from e
+                    if kind == "skip_model":
+                        break
+                await asyncio.sleep(1.5 * attempt)
+
+        # every model was skipped or hit quota this round: wait for the soonest per-minute reset
+        now = loop.time()
+        pending = [(until - now, daily) for until, daily in (_COOLDOWN.get(m, (0.0, False)) for m in MODELS) if until > now]
+        if len(pending) == len(MODELS) and all(daily for _, daily in pending):
+            raise QuotaExhausted(f"All models exhausted their daily quota: {str(last_err)[:200]}")
+        minute_waits = [w for w, daily in pending if not daily]
+        if pending and minute_waits and (tried == 0 or len(pending) == len(MODELS)):
+            await asyncio.sleep(min(min(minute_waits) + 1.0, MAX_QUOTA_WAIT_SECONDS))
+            continue
+        break
     raise GenerationError(f"All models failed: {last_err}")
 
 
@@ -1484,18 +1541,24 @@ async def send_saq_messages(message: Message, items: list[dict], start: int = 1)
         await asyncio.sleep(0.4)
 
 
-async def make_practical_item(sem: asyncio.Semaphore, img: dict) -> list[dict]:
-    """One slide image -> 0..N questions, each with its own cropped specimen picture."""
+async def make_practical_item(sem: asyncio.Semaphore, img: dict, abort: asyncio.Event) -> tuple[list[dict], bool]:
+    """One slide image -> (0..N questions with cropped specimen pictures, failed?)."""
     async with sem:
+        if abort.is_set():
+            return [], True
         try:
             contents = [
                 types.Part.from_bytes(data=img["jpg"], mime_type="image/jpeg"),
                 f"{PRACTICAL_PROMPT}\n\nSLIDE TEXT (this slide and its neighbours):\n{img['text'] or '(none)'}",
             ]
             res = await generate_structured(contents, PracticalResult, 0.2)
+        except QuotaExhausted as e:
+            abort.set()  # no point sending the remaining images
+            logger.warning("Practical aborted, daily quota exhausted (page %s): %s", img.get("page"), str(e)[:120])
+            return [], True
         except GenerationError as e:
             logger.warning("Practical item failed (page %s): %s", img.get("page"), str(e)[:120])
-            return []
+            return [], True
     items: list[dict] = []
     for spec in res.specimens[:MAX_SPECIMENS_PER_IMAGE]:
         item = finalize_practical(spec)
@@ -1505,33 +1568,36 @@ async def make_practical_item(sem: asyncio.Semaphore, img: dict) -> list[dict]:
         item["jpg"] = await asyncio.to_thread(crop_specimen, img["jpg"], box) if PRACTICAL_CROP else img["jpg"]
         item["page"] = img["page"]
         items.append(item)
-    return items
+    return items, False
 
 
-async def produce_practical(images: list[dict], progress=None) -> list[dict]:
+async def produce_practical(images: list[dict], progress=None) -> tuple[list[dict], int]:
+    """Returns (questions, number of images that could not be analysed)."""
     sem = asyncio.Semaphore(PRACTICAL_CONCURRENCY)
+    abort = asyncio.Event()
     done = 0
     total = len(images)
 
-    async def one(img: dict) -> list[dict]:
+    async def one(img: dict) -> tuple[list[dict], bool]:
         nonlocal done
-        items = await make_practical_item(sem, img)
+        result = await make_practical_item(sem, img, abort)
         done += 1
         if progress and (done % 10 == 0 or done == total):
             await progress(done, total)
-        return items
+        return result
 
     results = await asyncio.gather(*(one(i) for i in images))
+    failed = sum(1 for _, bad in results if bad)
     out: list[dict] = []
     seen_hashes: set[str] = set()
-    for group in results:  # document order is preserved by gather
+    for group, _bad in results:  # document order is preserved by gather
         for it in group:
             digest = hashlib.md5(it["jpg"]).hexdigest()
             if digest in seen_hashes:
                 continue
             seen_hashes.add(digest)
             out.append(it)
-    return out[:MAX_PRACTICAL_QUESTIONS]
+    return out[:MAX_PRACTICAL_QUESTIONS], failed
 
 
 async def send_practical(message: Message, items: list[dict]) -> None:
@@ -1605,12 +1671,16 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
                 await safe_edit(wait, f"⏳ تحليل الصور... {done}/{total}")
 
             await safe_edit(wait, f"⏳ تحليل {len(images)} صورة وتجهيز الأسئلة...")
-            items = await produce_practical(images, progress)
+            items, failed = await produce_practical(images, progress)
             if not items:
-                await safe_edit(wait, "لم أجد عينات صالحة لتحويلها إلى أسئلة في هذه المحاضرة.")
+                if failed:
+                    await safe_edit(wait, "⚠️ حصة Gemini (الحد المسموح لمفتاح الـ API) خلصت ولم أتمكن من تحليل الصور. انتظر دقائق أو حاول لاحقًا، أو فعّل الدفع في Google AI Studio.")
+                else:
+                    await safe_edit(wait, "لم أجد عينات صالحة لتحويلها إلى أسئلة في هذه المحاضرة.")
                 return False
             s.practical = items
-            await safe_edit(wait, f"✅ جاهز: {len(items)} سؤال من {len(images)} صورة (تم قص العينات وتخطي الصور اللي مش عينات). جاري الإرسال كله...")
+            note = f"\n⚠️ تعذر تحليل {failed} صورة بسبب حد الاستخدام (Gemini quota)." if failed else ""
+            await safe_edit(wait, f"✅ جاهز: {len(items)} سؤال من {len(images)} صورة (تم قص العينات وتخطي الصور اللي مش عينات).{note}\nجاري الإرسال كله...")
             await send_practical(message, items)
             await message.reply_text(
                 f"تم إرسال {len(items)} سؤال Practical. بعد الإجابة يظهر الشرح تلقائيًا.",
@@ -1683,6 +1753,10 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
 
         return True
 
+    except QuotaExhausted as e:
+        logger.error("Gemini quota exhausted: %s", str(e)[:200])
+        await safe_edit(wait, "⚠️ حصة Gemini اليومية للمفتاح خلصت. حاول لاحقًا (تتجدد يوميًا) أو فعّل الدفع في Google AI Studio.")
+        return False
     except GenerationError as e:
         logger.error("Generation failed: %s", e)
         await safe_edit(wait, "⚠️ خدمة التوليد مشغولة حاليًا. انتظر قليلًا ثم أعد المحاولة.")
