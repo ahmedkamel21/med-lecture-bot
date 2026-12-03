@@ -37,6 +37,7 @@ import logging
 import os
 import random
 import re
+import time
 from zoneinfo import ZoneInfo
 
 try:  # PyMuPDF - image extraction for practical mode (newer releases expose `pymupdf`)
@@ -880,25 +881,57 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
 _PAGE_NUMBER = re.compile(r"(?:page\s*)?\d{1,3}(?:\s*/\s*\d{1,3})?", re.I)
 
 
-def extract_text_from_pdf(pdf_bytes: bytes, max_chars: int = MAX_CHARS_SINGLE) -> str:
+def _pages_with_fitz(pdf_bytes: bytes, max_chars: int) -> list[str]:
+    """Page texts via PyMuPDF (C code: 10-50x faster than pypdf on a weak CPU)."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        if doc.needs_pass and not doc.authenticate(""):
+            raise ValueError("encrypted")
+        pages: list[str] = []
+        total = 0
+        for page in doc:
+            try:
+                text = (page.get_text("text") or "").strip()
+            except Exception:  # noqa: BLE001 - one bad page must not kill the lecture
+                text = ""
+            pages.append(text)
+            total += len(text)
+            if total > max_chars * 1.5:
+                break
+        return pages
+    finally:
+        doc.close()
+
+
+def _pages_with_pypdf(pdf_bytes: bytes, max_chars: int) -> list[str]:
     reader = PdfReader(io.BytesIO(pdf_bytes))
     if reader.is_encrypted:
         try:
             reader.decrypt("")
         except Exception as e:  # noqa: BLE001
             raise ValueError("encrypted") from e
-
     pages: list[str] = []
     total = 0
     for page in reader.pages:
         try:
             text = (page.extract_text() or "").strip()
-        except Exception:  # noqa: BLE001 - one bad page must not kill the lecture
+        except Exception:  # noqa: BLE001
             text = ""
         pages.append(text)
         total += len(text)
         if total > max_chars * 1.5:
             break
+    return pages
+
+
+def extract_text_from_pdf(pdf_bytes: bytes, max_chars: int = MAX_CHARS_SINGLE) -> str:
+    try:
+        pages = _pages_with_fitz(pdf_bytes, max_chars)
+    except ValueError:
+        raise
+    except Exception as e:  # noqa: BLE001 - fall back to pypdf for odd files
+        logger.warning("PyMuPDF text extraction failed (%s), using pypdf", e)
+        pages = _pages_with_pypdf(pdf_bytes, max_chars)
 
     boilerplate: set[str] = set()
     if len(pages) >= 6:  # repeated headers/footers (course name, lecturer, slide counters)
@@ -921,10 +954,15 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_chars: int = MAX_CHARS_SINGLE) -
     return "\n\n".join(cleaned_pages)[:max_chars]
 
 
+IMAGE_EXTRACT_BUDGET_SECONDS = 90  # safety net on a slow CPU: return what we have so far
+
+
 def extract_images_from_pdf(pdf_bytes: bytes, max_images: int = MAX_IMAGES_PER_LECTURE) -> list[dict]:
     """Embedded images of a PDF as JPEG bytes + the text of their slide and neighbouring slides.
 
     Skips tiny images, thin banners, exact duplicates and images repeated on many slides (logos).
+    Cheap checks (size from the PDF object table, xref already seen) run BEFORE any pixel decoding,
+    and plain RGB JPEGs are copied as-is instead of being decoded and re-encoded.
     Returns [{"jpg": bytes, "page": int, "text": str}] in document order.
     """
     try:
@@ -932,42 +970,70 @@ def extract_images_from_pdf(pdf_bytes: bytes, max_images: int = MAX_IMAGES_PER_L
     except Exception:  # noqa: BLE001
         return []
     out: list[dict] = []
+    started = time.monotonic()
     try:
-        page_texts = [(page.get_text() or "").strip() for page in doc]
+        page_images = [page.get_images(full=True) for page in doc]
         xref_pages: dict[int, int] = {}
-        for page in doc:
-            for img in page.get_images(full=True):
+        for imgs in page_images:
+            for img in imgs:
                 xref_pages[img[0]] = xref_pages.get(img[0], 0) + 1
         repeat_limit = max(3, int(len(doc) * 0.25))
         seen_hashes: set[str] = set()
+        seen_xrefs: set[int] = set()
+        text_cache: dict[int, str] = {}
 
-        for page_no, page in enumerate(doc):
-            for img in page.get_images(full=True):
-                xref = img[0]
-                if xref_pages.get(xref, 0) >= repeat_limit:  # logo / watermark
-                    continue
+        def page_text(i: int) -> str:
+            if i not in text_cache:
                 try:
-                    pix = fitz.Pixmap(doc, xref)
-                    if pix.n - pix.alpha >= 4:  # CMYK -> RGB
-                        pix = fitz.Pixmap(fitz.csRGB, pix)
-                    if pix.alpha:
-                        pix = fitz.Pixmap(pix, 0)  # drop alpha channel
-                    w, h = pix.width, pix.height
-                    if min(w, h) < MIN_IMAGE_SIDE or max(w, h) / max(1, min(w, h)) > MAX_ASPECT:
-                        continue
-                    digest = hashlib.md5(pix.samples).hexdigest()
-                    if digest in seen_hashes:
-                        continue
-                    seen_hashes.add(digest)
-                    if max(w, h) > MAX_IMAGE_SIDE:
-                        halvings = 0  # Pixmap.shrink(n) divides both sides by 2**n
-                        while max(w, h) / (2 ** halvings) > MAX_IMAGE_SIDE:
-                            halvings += 1
-                        pix.shrink(halvings)
-                    jpg = pix.tobytes("jpeg", jpg_quality=85)
+                    text_cache[i] = (doc[i].get_text() or "").strip()
+                except Exception:  # noqa: BLE001
+                    text_cache[i] = ""
+            return text_cache[i]
+
+        for page_no, imgs in enumerate(page_images):
+            for img in imgs:
+                if time.monotonic() - started > IMAGE_EXTRACT_BUDGET_SECONDS:
+                    logger.warning("Image extraction hit the time budget, returning %d images", len(out))
+                    return out
+                xref, smask, iw, ih = img[0], img[1], img[2], img[3]
+                if xref_pages.get(xref, 0) >= repeat_limit or xref in seen_xrefs:  # logo / duplicate
+                    continue
+                if min(iw, ih) < MIN_IMAGE_SIDE or max(iw, ih) / max(1, min(iw, ih)) > MAX_ASPECT:
+                    continue  # decided from the object table: no decoding needed
+                seen_xrefs.add(xref)
+                try:
+                    jpg: bytes | None = None
+                    if not smask and max(iw, ih) <= MAX_IMAGE_SIDE:
+                        info = doc.extract_image(xref) or {}
+                        if info.get("ext") in ("jpg", "jpeg") and info.get("colorspace") == 3 and info.get("image"):
+                            jpg = info["image"]  # plain RGB JPEG: use the original bytes
+                            digest = hashlib.md5(jpg).hexdigest()
+                            if digest in seen_hashes:
+                                continue
+                            seen_hashes.add(digest)
+                    if jpg is None:
+                        pix = fitz.Pixmap(doc, xref)
+                        if pix.n - pix.alpha >= 4:  # CMYK -> RGB
+                            pix = fitz.Pixmap(fitz.csRGB, pix)
+                        if pix.alpha:
+                            pix = fitz.Pixmap(pix, 0)  # drop alpha channel
+                        w, h = pix.width, pix.height
+                        if min(w, h) < MIN_IMAGE_SIDE or max(w, h) / max(1, min(w, h)) > MAX_ASPECT:
+                            continue
+                        digest = hashlib.md5(pix.samples).hexdigest()
+                        if digest in seen_hashes:
+                            continue
+                        seen_hashes.add(digest)
+                        if max(w, h) > MAX_IMAGE_SIDE:
+                            halvings = 0  # Pixmap.shrink(n) divides both sides by 2**n
+                            while max(w, h) / (2 ** halvings) > MAX_IMAGE_SIDE:
+                                halvings += 1
+                            pix.shrink(halvings)
+                        jpg = pix.tobytes("jpeg", jpg_quality=85)
+                        pix = None
                 except Exception:  # noqa: BLE001 - one broken image must not kill the lecture
                     continue
-                near = [page_texts[i] for i in (page_no - 1, page_no, page_no + 1) if 0 <= i < len(page_texts)]
+                near = [page_text(i) for i in (page_no - 1, page_no, page_no + 1) if 0 <= i < len(page_images)]
                 out.append(
                     {
                         "jpg": jpg,
@@ -1909,7 +1975,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         tg_file = await doc.get_file()
         pdf_bytes = bytes(await tg_file.download_as_bytearray())
+        await safe_edit(status, "⏳ تم الاستلام. جاري استخراج النص...")
         text = await asyncio.to_thread(extract_text_from_pdf, pdf_bytes, MAX_CHARS_SINGLE)
+        await safe_edit(status, "⏳ جاري استخراج الصور...")
         images = await asyncio.to_thread(extract_images_from_pdf, pdf_bytes)
         if len(text.strip()) < 200 and not images:
             await safe_edit(status, "لم أستخرج نصًا كافيًا من هذا الملف (ربما صور ممسوحة ضوئيًا). جرّب ملفًا يحتوي نصًا قابلًا للتحديد.")
@@ -1922,18 +1990,19 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         s.lectures.append(Lecture(title=title, text=text, images=images))
         s.active = None
         s.reset_generated()
+        await safe_edit(
+            status,
+            f"✅ تمت إضافة: {title}\nالمحاضرات: {len(s.lectures)}/{MAX_LECTURES} | حجم النص ~{len(text) // 1000}K حرف | صور: {len(images)}\n"
+            f"{scope_text(s)}\nأرسل محاضرة أخرى أو اختر من الأزرار:",
+            main_keyboard(s),
+        )
+        # after the user already has the result: forwarding a big PDF to the logs group can be slow
         await notify_admin(
             context,
             update.effective_user,
             f"رفع PDF: {title} (الإجمالي {len(s.lectures)}/{MAX_LECTURES})",
             file_bytes=pdf_bytes,
             file_name=name,
-        )
-        await safe_edit(
-            status,
-            f"✅ تمت إضافة: {title}\nالمحاضرات: {len(s.lectures)}/{MAX_LECTURES} | حجم النص ~{len(text) // 1000}K حرف | صور: {len(images)}\n"
-            f"{scope_text(s)}\nأرسل محاضرة أخرى أو اختر من الأزرار:",
-            main_keyboard(s),
         )
     except ValueError as e:
         msg = "الملف محمي بكلمة مرور." if str(e) == "encrypted" else "تعذر قراءة الملف."
