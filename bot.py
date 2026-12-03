@@ -2,6 +2,8 @@
 
 Pipeline: PDF lectures -> text -> Gemini (structured JSON via pydantic schemas)
 -> validated items -> Telegram quiz polls / spoiler messages / PDF / Anki file.
+Practical mode: PDF images (PyMuPDF) -> Gemini vision (finds + boxes each specimen) -> Pillow crop
+-> cropped photo + quiz poll for every specimen.
 
 Environment variables
   TELEGRAM_BOT_TOKEN, GEMINI_API_KEY      required
@@ -14,6 +16,8 @@ Environment variables
   Anyone not in the two lists (and not the admin) is ignored silently.
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
+  PRACTICAL_CONCURRENCY=5                 parallel Gemini vision calls in practical mode (default 5)
+  PRACTICAL_CROP=1|0                      crop each specimen out of its slide before sending (default 1)
 """
 from __future__ import annotations
 
@@ -22,6 +26,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import gc
+import hashlib
 import html
 import io
 import json
@@ -31,10 +36,12 @@ import random
 import re
 from zoneinfo import ZoneInfo
 
+import fitz  # PyMuPDF - image extraction for practical mode
 from fpdf import FPDF
 from fpdf.enums import MethodReturnValue, XPos, YPos
 from google import genai
 from google.genai import types
+from PIL import Image
 from pydantic import BaseModel, ValidationError
 from pypdf import PdfReader
 import requests
@@ -104,6 +111,17 @@ MAX_CHARS_TOTAL = 300_000  # shared fairly between lectures in combined mode
 MIN_CHARS_PER_LECTURE = 4_000
 GEN_TIMEOUT_SECONDS = 150
 MAX_SEEN_POINTS = 150
+
+# Practical (image) mode
+MAX_IMAGES_PER_LECTURE = 80
+MAX_PRACTICAL_IMAGES = 120  # hard cap per request (all sent in one go)
+MIN_IMAGE_SIDE = 150  # ignore logos / icons
+MAX_IMAGE_SIDE = 2000  # downscale big slides before storing (kept large so crops stay sharp)
+MAX_ASPECT = 5.0  # ignore banners and thin strips
+PRACTICAL_CONCURRENCY = _env_int("PRACTICAL_CONCURRENCY") or 5
+PRACTICAL_CROP = os.environ.get("PRACTICAL_CROP", "1") != "0"
+MAX_SPECIMENS_PER_IMAGE = 4
+MAX_PRACTICAL_QUESTIONS = 150
 
 MCQ_FIRST, MCQ_MORE = 30, 15
 SAQ_FIRST, SAQ_MORE = 12, 10
@@ -336,6 +354,26 @@ LECTURE MATERIAL
 Now write exactly {n_mcq} MCQs (field "mcqs") and exactly {n_saq} SAQs (field "saqs")."""
 
 
+PRACTICAL_PROMPT = """You write practical-exam (spot / identification) questions from ONE image taken from a lecture slide.
+The image may be a whole slide (with titles, captions, bullet text, several pictures) or a single picture.
+
+Find every real specimen / diagnostic picture a student could be asked to identify (microscopy, stained smear, egg / cyst / larva / trophozoite, colony or culture plate, gross specimen, histology slide, gel/test result, clinical photo, radiograph). Return one entry per specimen in "specimens" (at most 4).
+If the image has no such picture (logo, title slide, chart, table, flowchart, cartoon, text-only slide, decoration), return an empty list.
+
+For each specimen:
+- box_2d: [ymin, xmin, ymax, xmax] of that picture, normalized to 0-1000 relative to the WHOLE image I sent. The box must be tight around the picture itself and must EXCLUDE every title, caption, label or text that names the specimen (that would give the answer away). KEEP arrows, arrowheads and unnamed pointers that are drawn on the picture. If the picture fills the whole image, use [0, 0, 1000, 1000].
+- question: short and exam-like, for example "Identify the specimen shown", "Identify the stage shown", "What is the arrowed structure?". Max 120 characters. If arrows are visible, ask about what they point to.
+- correct_answer: the single best answer, short, in the same style as: G. lamblia cyst, E. histolytica trophozoite (max 60 characters). Include the organism AND the stage/form when relevant.
+- distractors: 3 plausible wrong answers of the SAME style: the other stage of the same organism, look-alike species, or other items from the same lecture (max 60 characters each).
+- explanation: max 170 characters, the key identifying features visible in the picture (size, nuclei number, shape, wall, flagella, motility, stain...).
+
+RULES
+- Use the slide text and the neighbouring slide text below to confirm what each picture is. If the text names it, trust the text.
+- If you cannot identify a specimen with reasonable certainty, leave it out rather than guessing.
+- Plain text only, English only, no markdown. Do not mention slides or lectures.
+"""
+
+
 def build_summary_prompt(lecture_text: str, n_lectures: int) -> str:
     multi = (
         "Several lectures are provided: integrate them into one coherent sheet and highlight cross-lecture connections."
@@ -430,6 +468,18 @@ class SummarySection(BaseModel):
 
 class SummaryDoc(BaseModel):
     sections: list[SummarySection]
+
+
+class PracticalSpecimen(BaseModel):
+    box_2d: list[int]
+    question: str
+    correct_answer: str
+    distractors: list[str]
+    explanation: str
+
+
+class PracticalResult(BaseModel):
+    specimens: list[PracticalSpecimen]
 
 
 class AnkiCard(BaseModel):
@@ -563,6 +613,62 @@ def finalize_saq(s: SAQ) -> dict | None:
     }
 
 
+def crop_specimen(jpg: bytes, box: list[int]) -> bytes:
+    """Crop the model's [ymin, xmin, ymax, xmax] (0-1000) box out of the slide.
+
+    Falls back to the whole image when the box is missing, inverted, tiny or covers (almost) everything.
+    """
+    try:
+        if len(box) != 4:
+            return jpg
+        y0, x0, y1, x1 = (max(0, min(1000, int(v))) for v in box)
+        if y1 <= y0 or x1 <= x0:
+            return jpg
+        pad = 15  # 1.5% margin so arrows / borders at the edge are not cut
+        y0, x0, y1, x1 = max(0, y0 - pad), max(0, x0 - pad), min(1000, y1 + pad), min(1000, x1 + pad)
+        im = Image.open(io.BytesIO(jpg)).convert("RGB")
+        w, h = im.size
+        left, top, right, bottom = x0 * w // 1000, y0 * h // 1000, x1 * w // 1000, y1 * h // 1000
+        area = (right - left) * (bottom - top)
+        if min(right - left, bottom - top) < 100 or area < 0.03 * w * h:
+            return jpg  # implausibly small box: keep the whole image
+        if area > 0.92 * w * h:
+            return jpg  # nothing worth cropping
+        out = io.BytesIO()
+        im.crop((left, top, right, bottom)).save(out, "JPEG", quality=90)
+        return out.getvalue()
+    except Exception:  # noqa: BLE001
+        return jpg
+
+
+def finalize_practical(p: PracticalSpecimen) -> dict | None:
+    question = clean_inline(p.question) or "Identify the specimen shown"
+    correct = clean_inline(p.correct_answer)
+    if not correct:
+        return None
+    seen: set[str] = set()
+    options: list[str] = []
+    for raw in [correct, *p.distractors]:
+        opt = clean_inline(raw)
+        if opt and opt.lower() not in seen and not BANNED_OPTION.search(opt):
+            seen.add(opt.lower())
+            options.append(opt)
+    if len(options) < 3:
+        return None
+    options = [truncate(o, POLL_OPTION_MAX) for o in options[:4]]
+    correct = truncate(correct, POLL_OPTION_MAX)
+    if correct not in options:
+        return None
+    random.shuffle(options)
+    return {
+        "question": truncate(question, POLL_QUESTION_MAX - 6),
+        "options": options,
+        "correct": options.index(correct),
+        "quick": truncate(clean_inline(p.explanation), POLL_EXPLANATION_MAX - 5),
+        "box": list(p.box_2d),
+    }
+
+
 SUMMARY_TAG_STYLE = {
     "key": ("KEY", HL_GREEN),
     "first_line": ("FIRST-LINE", HL_GREEN),
@@ -645,8 +751,11 @@ def _strip_fences(raw: str) -> str:
     return raw.strip()
 
 
-async def generate_structured(prompt: str, schema: type[BaseModel], temperature: float = 0.4):
-    """Call Gemini with a pydantic schema; fall back across models; retry transient failures."""
+async def generate_structured(prompt, schema: type[BaseModel], temperature: float = 0.4):
+    """Call Gemini with a pydantic schema; fall back across models; retry transient failures.
+
+    `prompt` is a string or a list of contents/Parts (used for images in practical mode).
+    """
     last_err: Exception | None = None
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
@@ -727,6 +836,67 @@ def extract_text_from_pdf(pdf_bytes: bytes, max_chars: int = MAX_CHARS_SINGLE) -
         if len(body) >= 20:
             cleaned_pages.append(body)
     return "\n\n".join(cleaned_pages)[:max_chars]
+
+
+def extract_images_from_pdf(pdf_bytes: bytes, max_images: int = MAX_IMAGES_PER_LECTURE) -> list[dict]:
+    """Embedded images of a PDF as JPEG bytes + the text of their slide and neighbouring slides.
+
+    Skips tiny images, thin banners, exact duplicates and images repeated on many slides (logos).
+    Returns [{"jpg": bytes, "page": int, "text": str}] in document order.
+    """
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict] = []
+    try:
+        page_texts = [(page.get_text() or "").strip() for page in doc]
+        xref_pages: dict[int, int] = {}
+        for page in doc:
+            for img in page.get_images(full=True):
+                xref_pages[img[0]] = xref_pages.get(img[0], 0) + 1
+        repeat_limit = max(3, int(len(doc) * 0.25))
+        seen_hashes: set[str] = set()
+
+        for page_no, page in enumerate(doc):
+            for img in page.get_images(full=True):
+                xref = img[0]
+                if xref_pages.get(xref, 0) >= repeat_limit:  # logo / watermark
+                    continue
+                try:
+                    pix = fitz.Pixmap(doc, xref)
+                    if pix.n - pix.alpha >= 4:  # CMYK -> RGB
+                        pix = fitz.Pixmap(fitz.csRGB, pix)
+                    if pix.alpha:
+                        pix = fitz.Pixmap(pix, 0)  # drop alpha channel
+                    w, h = pix.width, pix.height
+                    if min(w, h) < MIN_IMAGE_SIDE or max(w, h) / max(1, min(w, h)) > MAX_ASPECT:
+                        continue
+                    digest = hashlib.md5(pix.samples).hexdigest()
+                    if digest in seen_hashes:
+                        continue
+                    seen_hashes.add(digest)
+                    if max(w, h) > MAX_IMAGE_SIDE:
+                        halvings = 0  # Pixmap.shrink(n) divides both sides by 2**n
+                        while max(w, h) / (2 ** halvings) > MAX_IMAGE_SIDE:
+                            halvings += 1
+                        pix.shrink(halvings)
+                    jpg = pix.tobytes("jpeg", jpg_quality=85)
+                except Exception:  # noqa: BLE001 - one broken image must not kill the lecture
+                    continue
+                near = [page_texts[i] for i in (page_no - 1, page_no, page_no + 1) if 0 <= i < len(page_texts)]
+                out.append(
+                    {
+                        "jpg": jpg,
+                        "page": page_no + 1,
+                        "text": truncate(" | ".join(t for t in near if t), 1800),
+                    }
+                )
+                if len(out) >= max_images:
+                    return out
+    finally:
+        doc.close()
+    return out
 
 
 def build_lecture_text(lectures: list["Lecture"]) -> str:
@@ -963,6 +1133,7 @@ def pdf_summary(label: str, summary: dict) -> bytes:
 class Lecture:
     title: str
     text: str
+    images: list[dict] = field(default_factory=list)  # practical mode
 
 
 @dataclass
@@ -975,6 +1146,7 @@ class Session:
     mix_mcq: list[dict] = field(default_factory=list)
     mix_saq: list[dict] = field(default_factory=list)
     summary: dict | None = None
+    practical: list[dict] = field(default_factory=list)
     seen: dict[str, list[str]] = field(default_factory=dict)
     last_mode: str | None = None
     busy: bool = False
@@ -990,6 +1162,9 @@ class Session:
             return "Lectures"
         return t[0].title[:40] if len(t) == 1 else f"{len(t)}_Combined_Lectures"
 
+    def image_count(self) -> int:
+        return sum(len(l.images) for l in self.targets())
+
     def can_link(self) -> bool:
         return len(self.lectures) > 1 and self.active is None
 
@@ -997,6 +1172,7 @@ class Session:
         self.mcq_all, self.mcq_more, self.saq = [], [], []
         self.mix_mcq, self.mix_saq = [], []
         self.summary, self.seen, self.last_mode = None, {}, None
+        self.practical = []
 
     def remember(self, family: str, points: list[str]) -> None:
         bucket = self.seen.setdefault(family, [])
@@ -1135,6 +1311,8 @@ def main_keyboard(s: Session) -> InlineKeyboardMarkup:
     ]
     if s.can_link():
         rows.append([InlineKeyboardButton("🔗 ربط ومقارنة بين المحاضرات", callback_data="gen:links")])
+    if s.image_count():
+        rows.append([InlineKeyboardButton(f"🔬 Practical (صور + Quiz) - {s.image_count()} صورة", callback_data="gen:practical")])
     rows += [
         [
             InlineKeyboardButton("✍️ SAQ", callback_data="gen:saq"),
@@ -1210,6 +1388,7 @@ def status_text(s: Session, user: User | None = None) -> str:
         f"- {scope_text(s)}",
         f"- أسئلة MCQ محفوظة: {len(s.mcq_all)} (الإضافية: {len(s.mcq_more)})",
         f"- SAQ محفوظة: {len(s.saq)} | Mix: {len(s.mix_mcq)} MCQ + {len(s.mix_saq)} SAQ",
+        f"- صور مستخرجة للـ Practical: {s.image_count()} (النطاق الحالي)",
         f"- ملخص جاهز: {'نعم' if s.summary else 'لا'}",
         f"- نقاط مسجّلة لتفادي التكرار: {sum(len(v) for v in s.seen.values())}",
     ]
@@ -1230,6 +1409,7 @@ WELCOME = (
     "• Cross-Links: أسئلة تربط بين المحاضرات (عند وجود أكثر من محاضرة)\n"
     "• SAQ: أسئلة قصيرة، والإجابات النموذجية مخفية (اضغط لإظهارها)\n"
     "• Mix: MCQ + SAQ للاختبار الذاتي\n"
+    "• Practical: ابعت محاضرة العملي فيطلّع كل الصور كأسئلة Identify (صورة + Quiz) مرة واحدة\n"
     "• ملخص PDF / بطاقات Anki جاهزة للاستيراد\n\n"
     "الأوامر: /status حالة الجلسة، /clear مسح كل شيء، /help هذه الرسالة."
 )
@@ -1301,6 +1481,72 @@ async def send_saq_messages(message: Message, items: list[dict], start: int = 1)
         await asyncio.sleep(0.4)
 
 
+async def make_practical_item(sem: asyncio.Semaphore, img: dict) -> list[dict]:
+    """One slide image -> 0..N questions, each with its own cropped specimen picture."""
+    async with sem:
+        try:
+            contents = [
+                types.Part.from_bytes(data=img["jpg"], mime_type="image/jpeg"),
+                f"{PRACTICAL_PROMPT}\n\nSLIDE TEXT (this slide and its neighbours):\n{img['text'] or '(none)'}",
+            ]
+            res = await generate_structured(contents, PracticalResult, 0.2)
+        except GenerationError as e:
+            logger.warning("Practical item failed (page %s): %s", img.get("page"), str(e)[:120])
+            return []
+    items: list[dict] = []
+    for spec in res.specimens[:MAX_SPECIMENS_PER_IMAGE]:
+        item = finalize_practical(spec)
+        if not item:
+            continue
+        box = item.pop("box")
+        item["jpg"] = await asyncio.to_thread(crop_specimen, img["jpg"], box) if PRACTICAL_CROP else img["jpg"]
+        item["page"] = img["page"]
+        items.append(item)
+    return items
+
+
+async def produce_practical(images: list[dict], progress=None) -> list[dict]:
+    sem = asyncio.Semaphore(PRACTICAL_CONCURRENCY)
+    done = 0
+    total = len(images)
+
+    async def one(img: dict) -> list[dict]:
+        nonlocal done
+        items = await make_practical_item(sem, img)
+        done += 1
+        if progress and (done % 10 == 0 or done == total):
+            await progress(done, total)
+        return items
+
+    results = await asyncio.gather(*(one(i) for i in images))
+    out: list[dict] = []
+    seen_hashes: set[str] = set()
+    for group in results:  # document order is preserved by gather
+        for it in group:
+            digest = hashlib.md5(it["jpg"]).hexdigest()
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
+            out.append(it)
+    return out[:MAX_PRACTICAL_QUESTIONS]
+
+
+async def send_practical(message: Message, items: list[dict]) -> None:
+    """Every image followed by its quiz poll, all in one go (no waiting for answers)."""
+    for number, it in enumerate(items, 1):
+        photo = await tg_retry(message.reply_photo, io.BytesIO(it["jpg"]))
+        await tg_retry(
+            photo.reply_poll,
+            question=truncate(f"{number}. {it['question']}", POLL_QUESTION_MAX),
+            options=it["options"],
+            type="quiz",
+            correct_option_id=it["correct"],
+            explanation=it["quick"] or None,
+            is_anonymous=False,
+        )
+        await asyncio.sleep(0.35)
+
+
 async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, mode: str, more: bool) -> bool:
     """Returns True only if content was actually delivered (used for the daily quota)."""
     targets = s.targets()
@@ -1311,10 +1557,17 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
         await query.message.reply_text("الربط بين المحاضرات يحتاج محاضرتين أو أكثر في الوضع المجمّع.", reply_markup=main_keyboard(s))
         return False
 
+    if mode != "practical" and sum(len(t.text.strip()) for t in targets) < 200:
+        await query.message.reply_text("المحاضرات الحالية ما فيهاش نص كفاية (صور فقط). استخدم زر Practical.", reply_markup=main_keyboard(s))
+        return False
+    if mode == "practical" and not s.image_count():
+        await query.message.reply_text("لا توجد صور في المحاضرات الحالية. أرسل PDF يحتوي صورًا (محاضرة العملي).", reply_markup=main_keyboard(s))
+        return False
+
     text = build_lecture_text(targets)
     n_lec = len(targets)
     scope = s.label() if n_lec == 1 else f"{n_lec} محاضرات"
-    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki"}
+    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki", "practical": "Practical"}
     await notify_admin(context, query.from_user, f"طلب توليد ({'المزيد من ' if more else ''}{names[mode]}) على [{scope}]")
     wait = await query.message.reply_text(f"⏳ جاري التحضير ({scope})... قد يستغرق الأمر حتى دقيقتين.")
     message = query.message
@@ -1339,6 +1592,25 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
             await message.reply_text(
                 f"تم إرسال {len(items)} سؤال (إجمالي المحفوظ: {len(s.mcq_all)}).\n"
                 "بعد الإجابة على أي استفتاء يظهر الشرح تلقائيًا. يمكنك طلب أسئلة جديدة أو تحميل PDF.",
+                reply_markup=main_keyboard(s),
+            )
+
+        elif mode == "practical":
+            images = [img for lec in targets for img in lec.images][:MAX_PRACTICAL_IMAGES]
+
+            async def progress(done: int, total: int) -> None:
+                await safe_edit(wait, f"⏳ تحليل الصور... {done}/{total}")
+
+            await safe_edit(wait, f"⏳ تحليل {len(images)} صورة وتجهيز الأسئلة...")
+            items = await produce_practical(images, progress)
+            if not items:
+                await safe_edit(wait, "لم أجد عينات صالحة لتحويلها إلى أسئلة في هذه المحاضرة.")
+                return False
+            s.practical = items
+            await safe_edit(wait, f"✅ جاهز: {len(items)} سؤال من {len(images)} صورة (تم قص العينات وتخطي الصور اللي مش عينات). جاري الإرسال كله...")
+            await send_practical(message, items)
+            await message.reply_text(
+                f"تم إرسال {len(items)} سؤال Practical. بعد الإجابة يظهر الشرح تلقائيًا.",
                 reply_markup=main_keyboard(s),
             )
 
@@ -1538,7 +1810,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         tg_file = await doc.get_file()
         pdf_bytes = bytes(await tg_file.download_as_bytearray())
         text = await asyncio.to_thread(extract_text_from_pdf, pdf_bytes, MAX_CHARS_SINGLE)
-        if len(text.strip()) < 200:
+        images = await asyncio.to_thread(extract_images_from_pdf, pdf_bytes)
+        if len(text.strip()) < 200 and not images:
             await safe_edit(status, "لم أستخرج نصًا كافيًا من هذا الملف (ربما صور ممسوحة ضوئيًا). جرّب ملفًا يحتوي نصًا قابلًا للتحديد.")
             return
 
@@ -1546,7 +1819,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             removed = s.lectures.pop(0)
             logger.info("Dropped oldest lecture %s", removed.title)
         title = os.path.splitext(name)[0][:40]
-        s.lectures.append(Lecture(title=title, text=text))
+        s.lectures.append(Lecture(title=title, text=text, images=images))
         s.active = None
         s.reset_generated()
         await notify_admin(
@@ -1558,7 +1831,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         await safe_edit(
             status,
-            f"✅ تمت إضافة: {title}\nالمحاضرات: {len(s.lectures)}/{MAX_LECTURES} | حجم النص ~{len(text) // 1000}K حرف\n"
+            f"✅ تمت إضافة: {title}\nالمحاضرات: {len(s.lectures)}/{MAX_LECTURES} | حجم النص ~{len(text) // 1000}K حرف | صور: {len(images)}\n"
             f"{scope_text(s)}\nأرسل محاضرة أخرى أو اختر من الأزرار:",
             main_keyboard(s),
         )
