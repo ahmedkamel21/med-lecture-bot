@@ -1,8 +1,8 @@
-python-telegram-bot>=21
+python-telegram-bot>=21,<23
 google-genai
 pydantic>=2
 pypdf
-pymupdf
+pymupdf==1.24.14
 pillow
 fpdf2
 requests
