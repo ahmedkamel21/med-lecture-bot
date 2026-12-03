@@ -36,7 +36,10 @@ import random
 import re
 from zoneinfo import ZoneInfo
 
-import fitz  # PyMuPDF - image extraction for practical mode
+try:  # PyMuPDF - image extraction for practical mode (newer releases expose `pymupdf`)
+    import pymupdf as fitz
+except ImportError:  # older releases only expose `fitz`
+    import fitz
 from fpdf import FPDF
 from fpdf.enums import MethodReturnValue, XPos, YPos
 from google import genai
