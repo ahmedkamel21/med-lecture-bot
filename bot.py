@@ -6,7 +6,10 @@ Practical mode: PDF images (PyMuPDF) -> Gemini vision (finds + boxes each specim
 -> cropped photo + quiz poll for every specimen.
 
 Environment variables
-  TELEGRAM_BOT_TOKEN, GEMINI_API_KEY      required
+  TELEGRAM_BOT_TOKEN                      required
+  GEMINI_API_KEY                          required (or use GEMINI_API_KEYS)
+  GEMINI_API_KEYS=k1,k2,k3                optional extra keys: the next key is used only when the previous one
+                                          has run out of quota (use keys from DIFFERENT Google projects)
   ADMIN_CHAT_ID                           your user id (excluded from usage alerts)
   LOGS_CHAT_ID                            group that receives usage alerts
   FORWARD_UPLOADS=1|0                     forward users' PDFs to the logs group (default 1)
@@ -16,7 +19,7 @@ Environment variables
   Anyone not in the two lists (and not the admin) is ignored silently.
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
-  PRACTICAL_CONCURRENCY=5                 parallel Gemini vision calls in practical mode (default 3)
+  PRACTICAL_CONCURRENCY=3                 parallel Gemini vision calls in practical mode (default 3)
   PRACTICAL_CROP=1|0                      crop each specimen out of its slide before sending (default 1)
 """
 from __future__ import annotations
@@ -91,6 +94,20 @@ def _env_username_set(name: str) -> set[str]:
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+
+
+def _load_api_keys() -> list[str]:
+    """GEMINI_API_KEY first, then GEMINI_API_KEYS (comma / space / newline separated); no duplicates."""
+    raw = [os.environ.get("GEMINI_API_KEY", "")] + re.split(r"[,;\s]+", os.environ.get("GEMINI_API_KEYS", ""))
+    keys: list[str] = []
+    for k in raw:
+        k = k.strip().strip("\"'")
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+GEMINI_KEYS = _load_api_keys()
 ADMIN_CHAT_ID = _env_int("ADMIN_CHAT_ID")
 LOGS_CHAT_ID = _env_int("LOGS_CHAT_ID")
 UNLIMITED_USERNAMES = _env_username_set("UNLIMITED_USERNAMES")
@@ -726,23 +743,22 @@ class QuotaExhausted(GenerationError):
     """Every model hit its (daily) Gemini quota: retrying now is pointless."""
 
 
-# model -> (monotonic time until which it is skipped, is_daily_quota)
-_COOLDOWN: dict[str, tuple[float, bool]] = {}
+# (key index, model) -> (monotonic time until which it is skipped, is_daily_quota)
+_COOLDOWN: dict[tuple[int, str], tuple[float, bool]] = {}  # (key index, model) -> ...
 DAILY_COOLDOWN_SECONDS = 1800  # re-check a daily-exhausted model every 30 minutes
 MAX_QUOTA_WAIT_SECONDS = 70  # longest single wait for a per-minute quota to reset
 
 
-_client: genai.Client | None = None
+_clients: dict[int, genai.Client] = {}
 
 
-def get_client() -> genai.Client:
-    global _client
-    if _client is None:
-        _client = genai.Client(
-            api_key=GEMINI_API_KEY,
+def get_client(key_idx: int = 0) -> genai.Client:
+    if key_idx not in _clients:
+        _clients[key_idx] = genai.Client(
+            api_key=GEMINI_KEYS[key_idx],
             http_options=types.HttpOptions(timeout=GEN_TIMEOUT_SECONDS * 1000),
         )
-    return _client
+    return _clients[key_idx]
 
 
 def _classify_error(exc: Exception) -> str:
@@ -784,6 +800,9 @@ def _retry_delay(msg: str) -> float:
 async def generate_structured(prompt, schema: type[BaseModel], temperature: float = 0.4):
     """Call Gemini with a pydantic schema; fall back across models; retry transient failures.
 
+    Multiple keys: all models of key 1 are tried before key 2 is touched (and so on); key 1 is used
+    again as soon as its cooldown ends.
+
     429 handling: a model that hits its quota is put on cooldown (per-minute: the delay Gemini asks
     for; per-day: 30 min) and the next model is tried immediately. If every model is cooling down
     from a per-minute limit we wait for the soonest one; if all are daily-exhausted we raise
@@ -800,26 +819,28 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
         max_output_tokens=32768,
     )
     loop = asyncio.get_running_loop()
+    # key-major order: a later key is used only when every model of the earlier keys is cooling down
+    combos = [(ki, m) for ki in range(len(GEMINI_KEYS)) for m in MODELS]
     for _round in range(4):
         tried = 0
-        for model in MODELS:
-            until, _daily = _COOLDOWN.get(model, (0.0, False))
+        for ki, model in combos:
+            until, _daily = _COOLDOWN.get((ki, model), (0.0, False))
             if until > loop.time():
                 continue
             tried += 1
             for attempt in range(1, 3):
                 try:
                     resp = await asyncio.wait_for(
-                        get_client().aio.models.generate_content(model=model, contents=prompt, config=config),
+                        get_client(ki).aio.models.generate_content(model=model, contents=prompt, config=config),
                         timeout=GEN_TIMEOUT_SECONDS + 15,
                     )
                     return schema.model_validate_json(_strip_fences(resp.text or ""))
                 except (ValidationError, json.JSONDecodeError, ValueError) as e:
                     last_err = e
-                    logger.warning("Bad JSON from %s (attempt %s): %s", model, attempt, str(e)[:160])
+                    logger.warning("Bad JSON from %s/key%d (attempt %s): %s", model, ki + 1, attempt, str(e)[:160])
                 except asyncio.TimeoutError as e:
                     last_err = e
-                    logger.warning("Timeout from %s (attempt %s)", model, attempt)
+                    logger.warning("Timeout from %s/key%d (attempt %s)", model, ki + 1, attempt)
                     break  # a slow model will not get faster; try the next one
                 except Exception as e:  # noqa: BLE001 - classified below
                     last_err = e
@@ -827,24 +848,26 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
                     if _is_quota_error(msg):
                         daily = _is_daily_quota(msg)
                         wait_s = DAILY_COOLDOWN_SECONDS if daily else _retry_delay(msg)
-                        _COOLDOWN[model] = (loop.time() + wait_s, daily)
-                        logger.warning("%s quota hit (%s), cooling down %.0fs", model, "daily" if daily else "per-minute", wait_s)
-                        break  # next model right away
+                        _COOLDOWN[(ki, model)] = (loop.time() + wait_s, daily)
+                        logger.warning(
+                            "%s/key%d quota hit (%s), cooling down %.0fs", model, ki + 1, "daily" if daily else "per-minute", wait_s
+                        )
+                        break  # next model / next key right away
                     kind = _classify_error(e)
-                    logger.warning("%s failed (%s, %s): %s", model, attempt, kind, str(e)[:160])
+                    logger.warning("%s/key%d failed (%s, %s): %s", model, ki + 1, attempt, kind, str(e)[:160])
                     if kind == "fatal":
                         raise GenerationError(str(e)) from e
                     if kind == "skip_model":
                         break
                 await asyncio.sleep(1.5 * attempt)
 
-        # every model was skipped or hit quota this round: wait for the soonest per-minute reset
+        # every key/model was skipped or hit quota this round: wait for the soonest per-minute reset
         now = loop.time()
-        pending = [(until - now, daily) for until, daily in (_COOLDOWN.get(m, (0.0, False)) for m in MODELS) if until > now]
-        if len(pending) == len(MODELS) and all(daily for _, daily in pending):
-            raise QuotaExhausted(f"All models exhausted their daily quota: {str(last_err)[:200]}")
+        pending = [(until - now, daily) for until, daily in (_COOLDOWN.get(c, (0.0, False)) for c in combos) if until > now]
+        if len(pending) == len(combos) and all(daily for _, daily in pending):
+            raise QuotaExhausted(f"All keys/models exhausted their daily quota: {str(last_err)[:200]}")
         minute_waits = [w for w, daily in pending if not daily]
-        if pending and minute_waits and (tried == 0 or len(pending) == len(MODELS)):
+        if pending and minute_waits and (tried == 0 or len(pending) == len(combos)):
             await asyncio.sleep(min(min(minute_waits) + 1.0, MAX_QUOTA_WAIT_SECONDS))
             continue
         break
@@ -2009,8 +2032,9 @@ async def post_init(app: Application) -> None:
 
 
 def main() -> None:
-    if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
-        raise ValueError("اضبط TELEGRAM_BOT_TOKEN و GEMINI_API_KEY في متغيرات البيئة.")
+    if not TELEGRAM_BOT_TOKEN or not GEMINI_KEYS:
+        raise ValueError("اضبط TELEGRAM_BOT_TOKEN و GEMINI_API_KEY (أو GEMINI_API_KEYS) في متغيرات البيئة.")
+    logger.info("Gemini API keys loaded: %d", len(GEMINI_KEYS))
 
     if ADMIN_CHAT_ID is None and not UNLIMITED_USERNAMES and not LIMITED_USERNAMES:
         logger.warning("No admin and no usernames configured: the bot will ignore everyone.")
