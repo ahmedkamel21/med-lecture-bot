@@ -20,6 +20,8 @@ Environment variables
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
   PRACTICAL_CONCURRENCY=3                 parallel Gemini vision calls in practical mode (default 3)
+  PRACTICAL_MIN_CONFIDENCE=75             minimum model confidence (0-100) to keep a practical question
+  PRACTICAL_ALLOW_UNLABELED=0|1           1 = also keep specimens that no slide text names (less reliable)
   PRACTICAL_CROP=1|0                      crop each specimen out of its slide before sending (default 1)
 """
 from __future__ import annotations
@@ -134,10 +136,15 @@ GEN_TIMEOUT_SECONDS = 150
 MAX_SEEN_POINTS = 150
 
 # Practical (image) mode
-MAX_IMAGES_PER_LECTURE = 80
+MAX_IMAGES_PER_LECTURE = 60
 MAX_PRACTICAL_IMAGES = 120  # hard cap per request (all sent in one go)
 MIN_IMAGE_SIDE = 150  # ignore logos / icons
-MAX_IMAGE_SIDE = 2000  # downscale big slides before storing (kept large so crops stay sharp)
+MAX_IMAGE_SIDE = 1600  # downscale big pictures before storing (RAM is tight on small hosts)
+MAX_IMAGE_BYTES_PER_LECTURE = 28 * 1024 * 1024  # stop collecting pictures past this size
+MAX_SESSION_IMAGE_BYTES = 60 * 1024 * 1024  # across all lectures; oldest lectures lose their pictures first
+PRACTICAL_MIN_CONFIDENCE = _env_int("PRACTICAL_MIN_CONFIDENCE") or 75
+# 0 (default): a specimen is kept only if the slide text names it. 1: also keep purely visual identifications.
+PRACTICAL_ALLOW_UNLABELED = os.environ.get("PRACTICAL_ALLOW_UNLABELED", "0") == "1"
 MAX_ASPECT = 5.0  # ignore banners and thin strips
 PRACTICAL_CONCURRENCY = _env_int("PRACTICAL_CONCURRENCY") or 3
 PRACTICAL_CROP = os.environ.get("PRACTICAL_CROP", "1") != "0"
@@ -375,8 +382,8 @@ LECTURE MATERIAL
 Now write exactly {n_mcq} MCQs (field "mcqs") and exactly {n_saq} SAQs (field "saqs")."""
 
 
-PRACTICAL_PROMPT = """You write practical-exam (spot / identification) questions from ONE image taken from a lecture slide.
-The image may be a whole slide (with titles, captions, bullet text, several pictures) or a single picture.
+PRACTICAL_PROMPT = """You write practical-exam (spot / identification) questions from ONE picture taken from a lecture slide.
+The image may be a single picture or a whole slide (with titles, captions, several pictures).
 
 Find every real specimen / diagnostic picture a student could be asked to identify (microscopy, stained smear, egg / cyst / larva / trophozoite, colony or culture plate, gross specimen, histology slide, gel/test result, clinical photo, radiograph). Return one entry per specimen in "specimens" (at most 4).
 If the image has no such picture (logo, title slide, chart, table, flowchart, cartoon, text-only slide, decoration), return an empty list.
@@ -384,13 +391,17 @@ If the image has no such picture (logo, title slide, chart, table, flowchart, ca
 For each specimen:
 - box_2d: [ymin, xmin, ymax, xmax] of that picture, normalized to 0-1000 relative to the WHOLE image I sent. The box must be tight around the picture itself and must EXCLUDE every title, caption, label or text that names the specimen (that would give the answer away). KEEP arrows, arrowheads and unnamed pointers that are drawn on the picture. If the picture fills the whole image, use [0, 0, 1000, 1000].
 - question: short and exam-like, for example "Identify the specimen shown", "Identify the stage shown", "What is the arrowed structure?". Max 120 characters. If arrows are visible, ask about what they point to.
-- correct_answer: the single best answer, short, in the same style as: G. lamblia cyst, E. histolytica trophozoite (max 60 characters). Include the organism AND the stage/form when relevant.
-- distractors: 3 plausible wrong answers of the SAME style: the other stage of the same organism, look-alike species, or other items from the same lecture (max 60 characters each).
+- correct_answer: the single best answer, short, in the same style as: G. lamblia cyst, E. histolytica trophozoite (max 60 characters). Include the organism AND the stage/form. Use the exact wording of LECTURE VOCABULARY when the entry exists there.
+- distractors: 3 plausible wrong answers of the SAME style, taken from LECTURE VOCABULARY when possible: the other stage of the same organism, look-alike species, other items from the same lecture (max 60 characters each).
 - explanation: max 170 characters, the key identifying features visible in the picture (size, nuclei number, shape, wall, flagella, motility, stain...).
+- evidence: the exact words, copied character for character from the supplied text, that name THIS specimen (organism AND stage). Empty string if no supplied text names it.
+- confidence: integer 0-100, how sure you are that correct_answer is right (species AND stage).
 
-RULES
-- Use the slide text and the neighbouring slide text below to confirm what each picture is. If the text names it, trust the text.
-- If you cannot identify a specimen with reasonable certainty, leave it out rather than guessing.
+IDENTIFICATION RULES (accuracy matters more than quantity: a wrong answer key harms the student)
+- Text priority: NEAREST TEXT BLOCKS (adjacent ones first) > CURRENT SLIDE TEXT > NEIGHBOURING SLIDES. Neighbouring slides usually describe OTHER organisms: use them only if the current slide gives no clue and the picture clearly matches.
+- A slide often shows several pictures (for example cyst AND trophozoite, or two look-alike species). Match the picture to the right caption by position and by visible features; never reuse one caption for every picture.
+- Species and stage are both part of the answer. Check the stage (cyst vs trophozoite, egg vs larva) against what is visible: nuclei count and shape, chromatoid bodies, wall, size, ingested red cells, flagella.
+- If the text suggests two possible names and the picture does not settle it, or if you are not sure, leave the specimen out. Return only specimens with confidence 75 or more.
 - Plain text only, English only, no markdown. Do not mention slides or lectures.
 """
 
@@ -497,6 +508,12 @@ class PracticalSpecimen(BaseModel):
     correct_answer: str
     distractors: list[str]
     explanation: str
+    evidence: str
+    confidence: int
+
+
+class NameList(BaseModel):
+    names: list[str]
 
 
 class PracticalResult(BaseModel):
@@ -662,11 +679,37 @@ def crop_specimen(jpg: bytes, box: list[int]) -> bytes:
         return jpg
 
 
-def finalize_practical(p: PracticalSpecimen) -> dict | None:
+_STAGE_STEMS = ("cyst", "troph", "egg", "ovum", "larva", "adult", "schizont", "gametocyte", "oocyst", "promastigote", "amastigote", "microfilaria")
+_GENERIC_WORDS = {"cyst", "cysts", "trophozoite", "trophozoites", "egg", "eggs", "larva", "larvae", "adult", "stage", "form", "oocyst", "schizont", "gametocyte"}
+
+
+def _norm(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", (text or "").lower()))
+
+
+def evidence_supports(evidence: str, correct: str, haystack: str) -> bool:
+    """The quoted evidence must really occur in the supplied text AND name the same species and stage."""
+    ev = _norm(evidence)
+    if len(ev) < 4 or ev not in _norm(haystack):
+        return False
+    words = [w for w in _norm(correct).split() if len(w) > 3 and w not in _GENERIC_WORDS]
+    species = words[1:] if len(words) >= 2 else words  # skip the genus: "E. coli" / "Entamoeba coli" must both match on "coli"
+    if any(w not in ev for w in species):
+        return False
+    stages = [st for st in _STAGE_STEMS if st in _norm(correct)]
+    return all(st in ev for st in stages)
+
+
+def finalize_practical(p: PracticalSpecimen, haystack: str = "") -> dict | None:
     question = clean_inline(p.question) or "Identify the specimen shown"
     correct = clean_inline(p.correct_answer)
     if not correct:
         return None
+    confident = isinstance(p.confidence, int) and p.confidence >= PRACTICAL_MIN_CONFIDENCE
+    if not confident:
+        return None
+    if not PRACTICAL_ALLOW_UNLABELED and not evidence_supports(p.evidence, correct, haystack):
+        return None  # nothing in the lecture text confirms this identification: do not risk a wrong key
     seen: set[str] = set()
     options: list[str] = []
     for raw in [correct, *p.distractors]:
@@ -982,6 +1025,37 @@ def extract_images_from_pdf(pdf_bytes: bytes, max_images: int = MAX_IMAGES_PER_L
         seen_xrefs: set[int] = set()
         text_cache: dict[int, str] = {}
 
+        block_cache: dict[int, list] = {}
+
+        def nearest_text(page_idx: int, xref: int, limit: int = 5) -> str:
+            """Text blocks closest to the picture on its slide, nearest first (captions sit next to their picture)."""
+            try:
+                page = doc[page_idx]
+                rects = page.get_image_rects(xref)
+                if not rects:
+                    return ""
+                r = rects[0]
+                if page_idx not in block_cache:
+                    block_cache[page_idx] = page.get_text("blocks") or []
+                scored = []
+                for blk in block_cache[page_idx]:
+                    if len(blk) < 7 or blk[6] != 0:  # text blocks only
+                        continue
+                    t = " ".join(str(blk[4]).split())
+                    if len(t) < 3:
+                        continue
+                    dx = max(blk[0] - r.x1, r.x0 - blk[2], 0)
+                    dy = max(blk[1] - r.y1, r.y0 - blk[3], 0)
+                    scored.append(((dx * dx + dy * dy) ** 0.5, t))
+                scored.sort(key=lambda x: x[0])
+                return " || ".join(
+                    f"[{'adjacent' if d < 30 else 'near' if d < 120 else 'far'}] {truncate(t, 160)}" for d, t in scored[:limit]
+                )
+            except Exception:  # noqa: BLE001
+                return ""
+
+        total_bytes = 0
+
         def page_text(i: int) -> str:
             if i not in text_cache:
                 try:
@@ -1029,19 +1103,22 @@ def extract_images_from_pdf(pdf_bytes: bytes, max_images: int = MAX_IMAGES_PER_L
                             while max(w, h) / (2 ** halvings) > MAX_IMAGE_SIDE:
                                 halvings += 1
                             pix.shrink(halvings)
-                        jpg = pix.tobytes("jpeg", jpg_quality=85)
+                        jpg = pix.tobytes("jpeg", jpg_quality=80)
                         pix = None
                 except Exception:  # noqa: BLE001 - one broken image must not kill the lecture
                     continue
-                near = [page_text(i) for i in (page_no - 1, page_no, page_no + 1) if 0 <= i < len(page_images)]
+                neighbours = [page_text(i) for i in (page_no - 1, page_no + 1) if 0 <= i < len(page_images)]
                 out.append(
                     {
                         "jpg": jpg,
                         "page": page_no + 1,
-                        "text": truncate(" | ".join(t for t in near if t), 1800),
+                        "caption": nearest_text(page_no, xref),
+                        "text": truncate(page_text(page_no), 1200),
+                        "near_text": truncate(" | ".join(t for t in neighbours if t), 700),
                     }
                 )
-                if len(out) >= max_images:
+                total_bytes += len(jpg)
+                if len(out) >= max_images or total_bytes >= MAX_IMAGE_BYTES_PER_LECTURE:
                     return out
     finally:
         doc.close()
@@ -1098,6 +1175,18 @@ def ensure_fonts() -> tuple[str | None, str | None]:
             return _FONTS
     _FONTS = (_download_font("/tmp/Amiri-Regular.ttf"), _download_font("/tmp/Amiri-Bold.ttf"))
     return _FONTS
+
+
+def rss_mb() -> float:
+    """Resident memory of this process in MB (0 if unavailable): logged to spot out-of-memory kills."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
 
 
 class _Doc(FPDF):
@@ -1441,11 +1530,22 @@ async def tg_retry(fn, *args, **kwargs):
 
 
 async def safe_edit(message: Message, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
-    try:
-        await message.edit_text(text, reply_markup=markup)
-    except BadRequest as e:
-        if "not modified" not in str(e).lower():
+    """Edit a status message; survives flood control and network blips so a status never stays stuck."""
+    for _ in range(3):
+        try:
+            await message.edit_text(text, reply_markup=markup)
+            return
+        except BadRequest as e:
+            if "not modified" not in str(e).lower():
+                logger.warning("edit_text failed: %s", e)
+            return
+        except RetryAfter as e:
+            await asyncio.sleep(min(float(e.retry_after) + 1, 30))
+        except (TimedOut, NetworkError):
+            await asyncio.sleep(2)
+        except Exception as e:  # noqa: BLE001
             logger.warning("edit_text failed: %s", e)
+            return
 
 
 # ============================================================================
@@ -1630,7 +1730,7 @@ async def send_saq_messages(message: Message, items: list[dict], start: int = 1)
         await asyncio.sleep(0.4)
 
 
-async def make_practical_item(sem: asyncio.Semaphore, img: dict, abort: asyncio.Event) -> tuple[list[dict], bool]:
+async def make_practical_item(sem: asyncio.Semaphore, img: dict, abort: asyncio.Event, vocab: str = "") -> tuple[list[dict], bool]:
     """One slide image -> (0..N questions with cropped specimen pictures, failed?)."""
     async with sem:
         if abort.is_set():
@@ -1638,8 +1738,12 @@ async def make_practical_item(sem: asyncio.Semaphore, img: dict, abort: asyncio.
         try:
             contents = [
                 types.Part.from_bytes(data=img["jpg"], mime_type="image/jpeg"),
-                f"{PRACTICAL_PROMPT}\n\nSLIDE TEXT (this slide and its neighbours):\n{img['text'] or '(none)'}",
+                f"{PRACTICAL_PROMPT}\n\nLECTURE VOCABULARY (valid names):\n{vocab or '(none)'}"
+                f"\n\nNEAREST TEXT BLOCKS (closest to this picture first):\n{img.get('caption') or '(none)'}"
+                f"\n\nCURRENT SLIDE TEXT:\n{img.get('text') or '(none)'}"
+                f"\n\nNEIGHBOURING SLIDES (often about other organisms):\n{img.get('near_text') or '(none)'}",
             ]
+            haystack = " ".join(str(img.get(k) or "") for k in ("caption", "text", "near_text"))
             res = await generate_structured(contents, PracticalResult, 0.2)
         except QuotaExhausted as e:
             abort.set()  # no point sending the remaining images
@@ -1650,7 +1754,7 @@ async def make_practical_item(sem: asyncio.Semaphore, img: dict, abort: asyncio.
             return [], True
     items: list[dict] = []
     for spec in res.specimens[:MAX_SPECIMENS_PER_IMAGE]:
-        item = finalize_practical(spec)
+        item = finalize_practical(spec, haystack)
         if not item:
             continue
         box = item.pop("box")
@@ -1660,7 +1764,7 @@ async def make_practical_item(sem: asyncio.Semaphore, img: dict, abort: asyncio.
     return items, False
 
 
-async def produce_practical(images: list[dict], progress=None) -> tuple[list[dict], int]:
+async def produce_practical(images: list[dict], progress=None, vocab: str = "") -> tuple[list[dict], int]:
     """Returns (questions, number of images that could not be analysed)."""
     sem = asyncio.Semaphore(PRACTICAL_CONCURRENCY)
     abort = asyncio.Event()
@@ -1669,7 +1773,7 @@ async def produce_practical(images: list[dict], progress=None) -> tuple[list[dic
 
     async def one(img: dict) -> tuple[list[dict], bool]:
         nonlocal done
-        result = await make_practical_item(sem, img, abort)
+        result = await make_practical_item(sem, img, abort, vocab)
         done += 1
         if progress and (done % 10 == 0 or done == total):
             await progress(done, total)
@@ -1687,6 +1791,29 @@ async def produce_practical(images: list[dict], progress=None) -> tuple[list[dic
             seen_hashes.add(digest)
             out.append(it)
     return out[:MAX_PRACTICAL_QUESTIONS], failed
+
+
+async def build_catalog(lecture_text: str) -> str:
+    """One cheap text call: every organism/stage the lecture names, so options come from the lecture itself."""
+    if len(lecture_text.strip()) < 200:
+        return ""
+    prompt = (
+        "List every organism or specimen type that this lecture material describes and, where relevant, each of its "
+        "life-cycle stages or forms, written as 'Genus species stage' (for example 'Entamoeba coli trophozoite', "
+        "'Giardia lamblia cyst'). Include look-alike species. Maximum 60 items, no duplicates, English, plain text.\n\n"
+        f'LECTURE MATERIAL\n"""\n{lecture_text[:60000]}\n"""'
+    )
+    try:
+        res = await generate_structured(prompt, NameList, 0.1)
+    except GenerationError as e:
+        logger.warning("Vocabulary extraction failed: %s", str(e)[:120])
+        return ""
+    names: list[str] = []
+    for n in res.names:
+        n = truncate(clean_inline(n), 60)
+        if n and n.lower() not in {x.lower() for x in names}:
+            names.append(n)
+    return "; ".join(names[:60])
 
 
 async def send_practical(message: Message, items: list[dict]) -> None:
@@ -1727,7 +1854,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
     scope = s.label() if n_lec == 1 else f"{n_lec} محاضرات"
     names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki", "practical": "Practical"}
     await notify_admin(context, query.from_user, f"طلب توليد ({'المزيد من ' if more else ''}{names[mode]}) على [{scope}]")
-    wait = await query.message.reply_text(f"⏳ جاري التحضير ({scope})... قد يستغرق الأمر حتى دقيقتين.")
+    wait = await query.message.reply_text(f"⏳ جارٍ التحضير ({scope})... قد يستغرق الأمر حتى دقيقتين.")
     message = query.message
 
     try:
@@ -1745,7 +1872,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
                 s.mcq_all, s.mcq_more = list(items), []
             s.remember("mcq", [i["point"] for i in items])
             s.last_mode = mode
-            await safe_edit(wait, f"✅ تم توليد {len(items)} سؤال. جاري الإرسال...")
+            await safe_edit(wait, f"✅ تم توليد {len(items)} سؤال. جارٍ الإرسال...")
             await send_mcq_polls(message, items, start)
             await message.reply_text(
                 f"تم إرسال {len(items)} سؤال (إجمالي المحفوظ: {len(s.mcq_all)}).\n"
@@ -1760,16 +1887,16 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
                 await safe_edit(wait, f"⏳ تحليل الصور... {done}/{total}")
 
             await safe_edit(wait, f"⏳ تحليل {len(images)} صورة وتجهيز الأسئلة...")
-            items, failed = await produce_practical(images, progress)
+            vocab = await build_catalog(text)
+            items, failed = await produce_practical(images, progress, vocab)
             if not items:
                 if failed:
                     await safe_edit(wait, "⚠️ حصة Gemini (الحد المسموح لمفتاح الـ API) خلصت ولم أتمكن من تحليل الصور. انتظر دقائق أو حاول لاحقًا، أو فعّل الدفع في Google AI Studio.")
                 else:
-                    await safe_edit(wait, "لم أجد عينات صالحة لتحويلها إلى أسئلة في هذه المحاضرة.")
+                    await safe_edit(wait, "لم أجد عينات مؤكدة بنص المحاضرة. البوت يتجاهل أي صورة لا يجد اسمها مكتوبًا بجانبها لتفادي إجابة خاطئة.")
                 return False
-            s.practical = items
             note = f"\n⚠️ تعذر تحليل {failed} صورة بسبب حد الاستخدام (Gemini quota)." if failed else ""
-            await safe_edit(wait, f"✅ جاهز: {len(items)} سؤال من {len(images)} صورة (تم قص العينات وتخطي الصور اللي مش عينات).{note}\nجاري الإرسال كله...")
+            await safe_edit(wait, f"✅ جاهز: {len(items)} سؤال من {len(images)} صورة (تم قص العينات وتخطي الصور اللي مش عينات).{note}\nجارٍ الإرسال كله...")
             await send_practical(message, items)
             await message.reply_text(
                 f"تم إرسال {len(items)} سؤال Practical. بعد الإجابة يظهر الشرح تلقائيًا.",
@@ -1877,7 +2004,7 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, s: Session, kind
         await query.message.reply_text("لا يوجد محتوى محفوظ لهذا الخيار بعد. ولّده أولًا.", reply_markup=main_keyboard(s))
         return
     await notify_admin(context, query.from_user, f"تصدير PDF ({kind}) - {label}")
-    wait = await query.message.reply_text("⏳ جاري تجهيز ملف الـ PDF...")
+    wait = await query.message.reply_text("⏳ جارٍ تجهيز ملف الـ PDF...")
     try:
         data = await asyncio.to_thread(builder)
         await wait.delete()
@@ -1970,15 +2097,18 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     s = get_session(context)
-    status = await update.message.reply_text("⏳ جاري استلام المحاضرة وتحليل محتواها...")
+    status = await update.message.reply_text("⏳ جارٍ استلام المحاضرة وتحليل محتواها...")
     pdf_bytes: bytes | None = None
     try:
         tg_file = await doc.get_file()
-        pdf_bytes = bytes(await tg_file.download_as_bytearray())
-        await safe_edit(status, "⏳ تم الاستلام. جاري استخراج النص...")
-        text = await asyncio.to_thread(extract_text_from_pdf, pdf_bytes, MAX_CHARS_SINGLE)
-        await safe_edit(status, "⏳ جاري استخراج الصور...")
-        images = await asyncio.to_thread(extract_images_from_pdf, pdf_bytes)
+        pdf_bytes = await tg_file.download_as_bytearray()  # no extra copy: RAM is tight
+        logger.info("Upload %s: downloaded %.1f MB, rss=%.0f MB", name, len(pdf_bytes) / 1048576, rss_mb())
+        await safe_edit(status, "⏳ تم الاستلام. جارٍ استخراج النص...")
+        text = await asyncio.wait_for(asyncio.to_thread(extract_text_from_pdf, pdf_bytes, MAX_CHARS_SINGLE), 180)
+        logger.info("Upload %s: text done (%d chars), rss=%.0f MB", name, len(text), rss_mb())
+        await safe_edit(status, "⏳ جارٍ استخراج الصور...")
+        images = await asyncio.wait_for(asyncio.to_thread(extract_images_from_pdf, pdf_bytes), 180)
+        logger.info("Upload %s: %d images done, rss=%.0f MB", name, len(images), rss_mb())
         if len(text.strip()) < 200 and not images:
             await safe_edit(status, "لم أستخرج نصًا كافيًا من هذا الملف (ربما صور ممسوحة ضوئيًا). جرّب ملفًا يحتوي نصًا قابلًا للتحديد.")
             return
@@ -1988,6 +2118,12 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             logger.info("Dropped oldest lecture %s", removed.title)
         title = os.path.splitext(name)[0][:40]
         s.lectures.append(Lecture(title=title, text=text, images=images))
+        total_img = sum(len(i["jpg"]) for lec in s.lectures for i in lec.images)
+        for old in s.lectures[:-1]:  # keep the newest lecture's pictures, free the oldest ones first
+            if total_img <= MAX_SESSION_IMAGE_BYTES:
+                break
+            total_img -= sum(len(i["jpg"]) for i in old.images)
+            old.images = []
         s.active = None
         s.reset_generated()
         await safe_edit(
@@ -2004,6 +2140,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             file_bytes=pdf_bytes,
             file_name=name,
         )
+    except asyncio.TimeoutError:
+        logger.error("Document processing timed out, rss=%.0f MB", rss_mb())
+        await safe_edit(status, "⚠️ استغرق تحليل الملف وقتًا أطول من المسموح. جرّب ملفًا أصغر، أو زوّد الـ CPU والـ RAM من إعدادات الاستضافة.")
     except ValueError as e:
         msg = "الملف محمي بكلمة مرور." if str(e) == "encrypted" else "تعذر قراءة الملف."
         await safe_edit(status, f"⚠️ {msg}")
