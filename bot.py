@@ -19,6 +19,8 @@ Environment variables
   Anyone not in the two lists (and not the admin) is ignored silently.
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
+  BACKUP_CHAT_ID=-100123...               private channel that receives automatic backups (bot must be admin: post + pin)
+  BACKUP_INTERVAL_MINUTES=30              how often to back up (default 30, minimum 5); unchanged data is skipped
   PRACTICAL_CONCURRENCY=3                 parallel Gemini vision calls in practical mode (default 3)
   PRACTICAL_MIN_CONFIDENCE=75             minimum model confidence (0-100) to keep a practical question
   PRACTICAL_ALLOW_UNLABELED=0|1           1 = also keep specimens that no slide text names (less reliable)
@@ -31,6 +33,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import gc
+import gzip
 import hashlib
 import html
 import io
@@ -2015,6 +2018,205 @@ async def run_export(query, context: ContextTypes.DEFAULT_TYPE, s: Session, kind
 
 
 # ============================================================================
+# Backup to a private Telegram channel
+# ============================================================================
+# The bot keeps everything in memory, so a server wipe loses it. Every BACKUP_INTERVAL_MINUTES the bot
+# sends one gzip-JSON file to BACKUP_CHAT_ID and PINS it; on start-up it reads the pinned file back.
+# Saved: users' lectures (text only, not pictures), generated questions/summaries, daily quota, usage log.
+# Never saved: tokens or API keys.
+BACKUP_CHAT_ID = _env_int("BACKUP_CHAT_ID")
+BACKUP_INTERVAL_MINUTES = max(5, _env_int("BACKUP_INTERVAL_MINUTES") or 30)
+BACKUP_KEEP = max(1, _env_int("BACKUP_KEEP") or 3)  # newest backup files kept in the channel
+BACKUP_MAX_BYTES = 18 * 1024 * 1024  # Telegram lets a bot download at most 20 MB
+BACKUP_VERSION = 1
+_backup: dict = {"hash": None, "ids": [], "pinned": None, "lock": None, "task": None, "warned_pin": False}
+
+
+def _session_to_dict(s: Session, with_lectures: bool) -> dict:
+    return {
+        "lectures": [{"title": lec.title, "text": lec.text} for lec in s.lectures] if with_lectures else [],
+        "active": s.active if with_lectures else None,
+        "mcq_all": s.mcq_all,
+        "mcq_more": s.mcq_more,
+        "saq": s.saq,
+        "mix_mcq": s.mix_mcq,
+        "mix_saq": s.mix_saq,
+        "summary": s.summary,
+        "seen": s.seen,
+        "last_mode": s.last_mode,
+    }
+
+
+def build_backup_json(user_data: dict, light: bool = False) -> tuple[str, dict]:
+    """Snapshot as a JSON string (no awaits inside: consistent even while handlers run). Pictures are skipped."""
+    sessions: dict[str, dict] = {}
+    for uid, ud in list(user_data.items()):
+        sess = ud.get("session") if isinstance(ud, dict) else None
+        if isinstance(sess, Session) and (sess.lectures or sess.mcq_all or sess.saq or sess.mix_mcq or sess.mix_saq or sess.summary):
+            sessions[str(uid)] = _session_to_dict(sess, with_lectures=not light)
+    data = {
+        "sessions": sessions,
+        "quota": {u: [d, n] for u, (d, n) in QUOTA.items()},
+        "usage_log": [
+            {"ts": e["ts"].isoformat(), "uid": e["uid"], "user": e["user"], "details": e["details"]} for e in list(USAGE_LOG)
+        ],
+    }
+    stats = {
+        "users": len(sessions),
+        "lectures": sum(len(v["lectures"]) for v in sessions.values()),
+        "questions": sum(len(v["mcq_all"]) + len(v["saq"]) + len(v["mix_mcq"]) + len(v["mix_saq"]) for v in sessions.values()),
+    }
+    return json.dumps(data, ensure_ascii=False, sort_keys=True), stats
+
+
+def apply_backup(user_data: dict, data: dict) -> tuple[int, int]:
+    """Load a snapshot into memory. Returns (sessions restored, usage events restored). Bad entries are skipped."""
+    restored = 0
+    for uid, d in (data.get("sessions") or {}).items():
+        try:
+            lectures = [Lecture(title=str(x.get("title", ""))[:60], text=str(x.get("text", ""))) for x in d.get("lectures", [])]
+            active = d.get("active")
+            sess = Session(
+                lectures=lectures,
+                active=active if isinstance(active, int) and 0 <= active < len(lectures) else None,
+                mcq_all=list(d.get("mcq_all", [])),
+                mcq_more=list(d.get("mcq_more", [])),
+                saq=list(d.get("saq", [])),
+                mix_mcq=list(d.get("mix_mcq", [])),
+                mix_saq=list(d.get("mix_saq", [])),
+                summary=d.get("summary") or None,
+                seen={str(k): [str(i) for i in v] for k, v in (d.get("seen") or {}).items()},
+                last_mode=d.get("last_mode"),
+            )
+            user_data[int(uid)]["session"] = sess
+            restored += 1
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Skipping bad session %s in backup: %s", uid, e)
+    today = _today()
+    for uname, pair in (data.get("quota") or {}).items():
+        try:
+            if pair[0] == today:
+                QUOTA[str(uname)] = (str(pair[0]), int(pair[1]))
+        except Exception:  # noqa: BLE001
+            continue
+    events = 0
+    for e in data.get("usage_log") or []:
+        try:
+            USAGE_LOG.append({"ts": datetime.fromisoformat(e["ts"]), "uid": int(e["uid"]), "user": str(e["user"]), "details": str(e["details"])})
+            events += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return restored, events
+
+
+async def run_backup(app: Application, force: bool = False) -> str:
+    """Send + pin a fresh backup. Returns 'sent', 'unchanged', 'disabled' or 'error: ...'. Never raises."""
+    if not BACKUP_CHAT_ID:
+        return "disabled"
+    if _backup["lock"] is None:
+        _backup["lock"] = asyncio.Lock()
+    async with _backup["lock"]:
+        try:
+            for light in (False, True):  # second pass drops lecture texts if the file is too big
+                data_json, stats = build_backup_json(app.user_data, light=light)
+                digest = hashlib.sha256(data_json.encode("utf-8")).hexdigest()
+                if not force and digest == _backup["hash"]:
+                    return "unchanged"
+                now = datetime.now(CAIRO_TZ)
+                envelope = f'{{"v":{BACKUP_VERSION},"saved_at":"{now.isoformat()}","data":{data_json}}}'
+                gz = await asyncio.to_thread(gzip.compress, envelope.encode("utf-8"), 6)
+                if len(gz) <= BACKUP_MAX_BYTES:
+                    break
+                logger.warning("Backup is %.1f MB, retrying without lecture texts", len(gz) / 1048576)
+            else:
+                return "error: backup too large"
+
+            fname = f"medbot_backup_{now.strftime('%Y%m%d_%H%M%S')}.json.gz"
+            caption = (
+                f"💾 Backup {now.strftime('%Y-%m-%d %I:%M %p')} (Cairo)\n"
+                f"👥 {stats['users']} | 📚 {stats['lectures']} | ❓ {stats['questions']} | {len(gz) / 1024:.0f} KB"
+                + ("\n⚠️ بدون نصوص المحاضرات (الحجم كبير)" if light else "")
+            )
+            msg = await tg_retry(
+                app.bot.send_document, BACKUP_CHAT_ID, gz, filename=fname, caption=caption, disable_notification=True
+            )
+            _backup["hash"] = digest
+            _backup["ids"].append(msg.message_id)
+
+            try:  # the pinned message is how the next start-up finds the newest backup
+                await tg_retry(app.bot.pin_chat_message, BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
+                old_pin = _backup["pinned"]
+                _backup["pinned"] = msg.message_id
+                if old_pin and old_pin != msg.message_id:
+                    try:
+                        await app.bot.unpin_chat_message(BACKUP_CHAT_ID, old_pin)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as e:  # noqa: BLE001
+                if not _backup["warned_pin"]:
+                    _backup["warned_pin"] = True
+                    logger.error("Backup sent but could not be pinned (give the bot 'Pin Messages' admin right): %s", e)
+                return f"sent (not pinned: {type(e).__name__})"
+
+            while len(_backup["ids"]) > BACKUP_KEEP:  # keep only the newest few files in the channel
+                old_id = _backup["ids"].pop(0)
+                try:
+                    await app.bot.delete_message(BACKUP_CHAT_ID, old_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            return "sent"
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Backup failed: %s", e)
+            return f"error: {type(e).__name__}: {str(e)[:120]}"
+
+
+async def restore_backup(app: Application) -> None:
+    """On start-up: load the pinned backup of the channel, if any. Never raises."""
+    if not BACKUP_CHAT_ID:
+        return
+    try:
+        chat = await app.bot.get_chat(BACKUP_CHAT_ID)
+        pinned = chat.pinned_message
+        doc = getattr(pinned, "document", None) if pinned else None
+        if not doc:
+            logger.info("Backup restore: no pinned backup in the channel yet")
+            return
+        if doc.file_size and doc.file_size > 20 * 1024 * 1024:
+            logger.warning("Backup restore: pinned file is larger than the 20 MB bot download limit")
+            return
+        tg_file = await doc.get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        envelope = json.loads(gzip.decompress(raw).decode("utf-8"))
+        if envelope.get("v") != BACKUP_VERSION:
+            logger.warning("Backup restore: unknown version %r", envelope.get("v"))
+            return
+        sessions, events = apply_backup(app.user_data, envelope.get("data") or {})
+        _backup["pinned"] = pinned.message_id
+        _backup["ids"] = [pinned.message_id]
+        logger.info("Backup restored from %s: %d sessions, %d usage events", envelope.get("saved_at"), sessions, events)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Backup restore failed: %s", e)
+
+
+async def backup_loop(app: Application) -> None:
+    await asyncio.sleep(60)  # let start-up and the restore finish first
+    while True:
+        logger.info("Backup: %s", await run_backup(app))
+        await asyncio.sleep(BACKUP_INTERVAL_MINUTES * 60)
+
+
+async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or ADMIN_CHAT_ID is None or user.id != ADMIN_CHAT_ID:  # silent for everyone but the admin
+        return
+    if not BACKUP_CHAT_ID:
+        await update.message.reply_text("اضبط BACKUP_CHAT_ID (معرّف القناة الخاصة) في متغيرات البيئة أولًا.")
+        return
+    result = await run_backup(context.application, force=True)
+    await update.message.reply_text(f"💾 نتيجة النسخ الاحتياطي: {result}")
+
+
+# ============================================================================
 # Handlers
 # ============================================================================
 async def guard(update: Update) -> bool:
@@ -2237,6 +2439,21 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def post_init(app: Application) -> None:
     await asyncio.to_thread(ensure_fonts)  # warm the font cache so the first PDF is fast
+    if BACKUP_CHAT_ID:
+        await restore_backup(app)
+        _backup["task"] = asyncio.create_task(backup_loop(app))
+
+
+async def post_stop(app: Application) -> None:
+    """Runs on a normal shutdown/restart: stop the loop and try one last backup."""
+    task = _backup.get("task")
+    if task:
+        task.cancel()
+    if BACKUP_CHAT_ID:
+        try:
+            logger.info("Final backup: %s", await asyncio.wait_for(run_backup(app), 25))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Final backup skipped: %s", e)
 
 
 def main() -> None:
@@ -2261,12 +2478,14 @@ def main() -> None:
         .write_timeout(60)
         .pool_timeout(15)
         .post_init(post_init)
+        .post_stop(post_stop)
         .build()
     )
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("clear", cmd_clear))
     app.add_handler(CommandHandler("log", cmd_log))
+    app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, on_text))
     app.add_handler(CallbackQueryHandler(on_button))
