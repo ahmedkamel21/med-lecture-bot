@@ -92,6 +92,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("medbot")
+for _noisy in ("httpx", "httpx2", "httpcore"):  # their request lines print the bot token inside the URL
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 
 # ============================================================================
@@ -1076,6 +1078,9 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
                     if kind == "fatal":
                         raise GenerationError(str(e)) from e
                     if kind == "skip_model":
+                        break
+                    if "deadline" in msg or "504" in msg:  # waiting again on a slow model wastes minutes
+                        _COOLDOWN[(ki, model)] = (loop.time() + 120, False)
                         break
                 await asyncio.sleep(1.5 * attempt)
 
