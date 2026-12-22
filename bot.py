@@ -1433,6 +1433,7 @@ def extract_pdf_content(
     stop: threading.Event | None = None,
     max_chars: int = MAX_CHARS_SINGLE,
     report: dict | None = None,
+    with_images: bool = True,
 ) -> tuple[str, list[dict]]:
     """Text + pictures of a PDF file on disk, opening it ONCE (the old code opened it twice from RAM copies).
 
@@ -1448,11 +1449,30 @@ def extract_pdf_content(
             raise ValueError("encrypted")
         pages = _pages_with_fitz(doc, max_chars)
         text = _clean_pages(pages, max_chars)
-        images = _extract_images(doc, pages, flush, stop, report)
+        images = _extract_images(doc, pages, flush, stop, report) if with_images else []
         return text, images
     finally:
         doc.close()
         _free_mupdf_cache()
+
+
+def extract_pdf_images(path: str, flush=None, stop: threading.Event | None = None, report: dict | None = None) -> list[dict]:
+    """Second pass, pictures only: runs after the lecture text is already usable."""
+    try:
+        doc = fitz.open(path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Pictures skipped, PyMuPDF could not open the file: %s", e)
+        return []
+    try:
+        if doc.needs_pass and not doc.authenticate(""):
+            return []
+        return _extract_images(doc, _pages_with_fitz(doc, MAX_CHARS_SINGLE), flush, stop, report)
+    finally:
+        doc.close()
+        _free_mupdf_cache()
+
+
+IMAGE_LOCK = asyncio.Lock()  # one picture extraction at a time: two big PDFs together can exhaust the RAM
 
 
 def build_lecture_text(lectures: list["Lecture"]) -> str:
@@ -2948,6 +2968,7 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     status = await update.message.reply_text("⏳ جارٍ استلام المحاضرة وتحليل محتواها...")
     tmp_path: str | None = None
     stop = threading.Event()
+    owns_busy = True
     try:
         fd, tmp_path = tempfile.mkstemp(suffix=".pdf")
         os.close(fd)
@@ -2960,49 +2981,62 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             await tg_file.download_to_drive(custom_path=tmp_path)  # straight to disk: the PDF is never held in RAM
         logger.info("Upload %s: downloaded %.1f MB, rss=%.0f MB", name, os.path.getsize(tmp_path) / 1048576, rss_mb())
         title = os.path.splitext(name)[0][:40]
-        await safe_edit(status, "⏳ تم الاستلام. جارٍ استخراج النص والصور" + (" ورفعها للمخزن..." if MEDIA_CHAT_ID else "..."))
-        flush = make_flush(context.bot, asyncio.get_running_loop(), title)
-        report: dict = {}
-        text, images = await asyncio.wait_for(
-            asyncio.to_thread(extract_pdf_content, tmp_path, flush, stop, MAX_CHARS_SINGLE, report), 720
+        await safe_edit(status, "⏳ تم الاستلام. جارٍ استخراج النص...")
+        text, _ = await asyncio.wait_for(
+            asyncio.to_thread(extract_pdf_content, tmp_path, None, stop, MAX_CHARS_SINGLE, None, False), 300
         )
-        stored = sum(1 for i in images if i.get("file_id"))
-        logger.info("Upload %s: text %d chars, %d images (%d stored), rss=%.0f MB", name, len(text), len(images), stored, rss_mb())
-        if len(text.strip()) < 200 and not images:
-            await safe_edit(status, "لم أستخرج نصًا كافيًا من هذا الملف (ربما صور ممسوحة ضوئيًا). جرّب ملفًا يحتوي نصًا قابلًا للتحديد.")
-            return
-
         if len(s.lectures) >= MAX_LECTURES:
             removed = s.lectures.pop(0)
             logger.info("Dropped oldest lecture %s", removed.title)
             if s.active is not None:  # indexes shifted by one
                 s.active = s.active - 1 if s.active > 0 else None
-        s.lectures.append(Lecture(title=title, text=text, images=images))
-        total_img = sum(len(i.get("jpg", b"")) for lec in s.lectures for i in lec.images)
-        for old in s.lectures[:-1]:  # in-RAM pictures only: keep the newest lecture's, free the oldest first
-            if total_img <= MAX_SESSION_IMAGE_BYTES:
-                break
-            total_img -= sum(len(i.get("jpg", b"")) for i in old.images)
-            old.images = [i for i in old.images if i.get("file_id")]  # stored pictures cost no RAM: keep them
+        lecture = Lecture(title=title, text=text, images=[])
+        s.lectures.append(lecture)
         s.active = len(s.lectures) - 1  # the newly uploaded lecture becomes the selected scope automatically
         s.reset_generated()
-        where = "محفوظة في المخزن" if stored == len(images) and images else ("جزء منها في الذاكرة" if images else "")
-        warn = ""
-        if report.get("failed_pages"):
-            pg = sorted(set(report["failed_pages"]))
-            warn += f"\n⚠️ تعذّر قراءة {len(pg)} صورة (صفحات: {', '.join(map(str, pg[:15]))}{'...' if len(pg) > 15 else ''}). راجعي الصفحات دي يدويًا."
-        if report.get("capped"):
-            warn += f"\n⚠️ توقف استخراج الصور عند صفحة {report.get('stopped_at_page', '?')} (حد العدد أو الوقت). باقي الصور لم تُستخرج."
+        # the text is saved before the slow picture step, so a crash there does not lose the lecture
+        _spawn(run_backup(context.application, force=True))
         await safe_edit(
             status,
-            f"✅ تمت إضافة: {title}\nالمحاضرات: {len(s.lectures)}/{MAX_LECTURES} | حجم النص ~{len(text) // 1000}K حرف | صور: {len(images)}"
-            + (f" ({where})" if where else "")
-            + warn
-            + f"\n{scope_text(s)}\nأرسل محاضرة أخرى أو اختر من الأزرار:",
+            f"✅ النص جاهز: {title}\nتقدر تولّد أسئلة دلوقتي. الصور لسه بتتجهز...",
             main_keyboard(s),
         )
-        # save right away so a crash/restart does not lose the lecture (the periodic backup may be 30 min away)
-        _spawn(run_backup(context.application))
+        s.busy, owns_busy = False, False  # the user can generate while the pictures are read
+
+        report: dict = {}
+        flush = make_flush(context.bot, asyncio.get_running_loop(), title)
+        images: list[dict] = []
+        try:
+            async with IMAGE_LOCK:
+                images = await asyncio.wait_for(
+                    asyncio.to_thread(extract_pdf_images, tmp_path, flush, stop, report), 720
+                )
+        except asyncio.TimeoutError:
+            stop.set()
+            logger.error("Picture extraction timed out, rss=%.0f MB", rss_mb())
+            report["timeout"] = True
+        logger.info("Upload %s: text %d chars, %d images, rss=%.0f MB", name, len(text), len(images), rss_mb())
+        if lecture not in s.lectures:  # the user deleted it meanwhile
+            return
+        lecture.images = images
+        total_img = sum(len(i.get("jpg", b"")) for lec in s.lectures for i in lec.images)
+        for old in s.lectures:  # in-RAM pictures only: keep the newest lecture's, free the oldest first
+            if total_img <= MAX_SESSION_IMAGE_BYTES or old is lecture:
+                break
+            total_img -= sum(len(i.get("jpg", b"")) for i in old.images)
+            old.images = [i for i in old.images if i.get("file_id")]
+        warn = ""
+        if report.get("failed_pages"):
+            warn += f"\n⚠️ تعذّر قراءة صور في {len(set(report['failed_pages']))} صفحة."
+        if report.get("capped"):
+            warn += f"\n⚠️ توقف استخراج الصور عند صفحة {report.get('stopped_at_page', '?')}."
+        if report.get("timeout"):
+            warn += "\n⚠️ استخراج الصور أخد وقت أطول من المسموح، لكن النص محفوظ."
+        if len(text.strip()) < 200 and not images:
+            warn += "\n⚠️ الملف مفيهوش نص كفاية (ممكن يكون صور ممسوحة ضوئيًا)."
+        await update.message.reply_text(
+            f"✅ اكتملت: {title}\nالصور: {len(images)}{warn}\n{scope_text(s)}", reply_markup=main_keyboard(s)
+        )
         # after the user already has the result: forwarding a big PDF to the logs group can be slow
         await notify_admin(
             context,
@@ -3025,7 +3059,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         msg = "حجم الملف أكبر من حد تيليجرام (20 MB)." if "too big" in str(e).lower() else f"حدث خطأ أثناء قراءة الملف ({type(e).__name__})."
         await safe_edit(status, f"⚠️ {msg}")
     finally:
-        s.busy = False
+        if owns_busy:
+            s.busy = False
         if tmp_path:
             try:
                 os.remove(tmp_path)
