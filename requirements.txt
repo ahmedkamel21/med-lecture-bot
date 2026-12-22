@@ -6,3 +6,4 @@ pymupdf==1.24.14
 pillow
 fpdf2
 requests
+telethon>=1.36,<2
