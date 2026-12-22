@@ -343,7 +343,41 @@ MCQ_TYPES_LINKS = [
     "complication in one topic caused by therapy from another",
 ]
 
+MCQ_TYPES_CASES = [
+    "most likely diagnosis",
+    "next best step",
+    "underlying mechanism of the patient's finding",
+    "expected lab / imaging / histology finding",
+    "most appropriate treatment or likely adverse effect",
+    "complication to expect",
+]
+
+MCQ_TYPES_QUICK = [
+    "core concept from a main heading",
+    "key mechanism",
+    "key distinction between two things taught together",
+    "classic feature or association",
+]
+
+CASE_RULES = """
+CASE FORMAT (every item is a short case)
+- vignette is REQUIRED: 2 short sentences, max about 40 words, with only the clues needed to answer.
+- For a basic-science lecture use a short clinical or experimental scenario.
+"""
+
+QUICK_RULES = """
+QUICK CHECK FORMAT (these replace the vignette and length rules above)
+- vignette: always an empty string.
+- question: one direct question, max 100 characters, answerable in a few seconds.
+- correct_answer and distractors: as short as possible.
+"""
+
 MODE_INSTRUCTIONS = {
+    "cases": "FOCUS: apply the lecture to short patient cases. Every item is a case, never pure recall.",
+    "quick": (
+        "FOCUS: first-pass check for a student who has just studied the lecture once. Cover the MAIN ideas in the "
+        "order of the material, one question per idea. Easy to moderate, no tricks, no minor details or rare exceptions."
+    ),
     "mcq": (
         "FOCUS: balanced high-yield exam mastery. About 60-70% should be clinical vignettes testing "
         "diagnosis, next step or etiology; the rest should test core mechanisms, adverse effects, "
@@ -393,15 +427,22 @@ def _with_option_count(rules: str, n_options: int) -> str:
 def build_mcq_prompt(
     lecture_text: str, n_lectures: int, count: int, mode: str, seen_points: list[str], n_options: int = 4
 ) -> str:
-    types_list = {"mcq": MCQ_TYPES_BALANCED, "traps": MCQ_TYPES_TRAPS, "links": MCQ_TYPES_LINKS}[mode]
+    types_list = {
+        "mcq": MCQ_TYPES_BALANCED, "traps": MCQ_TYPES_TRAPS, "links": MCQ_TYPES_LINKS,
+        "cases": MCQ_TYPES_CASES, "quick": MCQ_TYPES_QUICK,
+    }[mode]
     multi = (
         f"There are {n_lectures} lectures. Spread the questions across ALL of them."
         if n_lectures > 1 and mode != "links"
         else ""
     )
     rules = MCQ_RULES
-    if mode in ("mcq", "traps"):
+    if mode in ("mcq", "traps", "cases", "quick"):
         rules += SHORT_STEM_RULES
+    if mode == "cases":
+        rules += CASE_RULES
+    if mode == "quick":
+        rules += QUICK_RULES
     if mode == "traps":
         rules = rules.replace(
             '- Never use "All of the above", "None of the above", "Both A and B" or any option that refers to other options.',
@@ -1953,6 +1994,12 @@ def main_keyboard(s: Session) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🎯 MCQ Traps", callback_data="gen:traps"),
         ]
     ]
+    rows.append(
+        [
+            InlineKeyboardButton("⚡ مراجعة سريعة", callback_data="gen:quick"),
+            InlineKeyboardButton("🩺 Cases", callback_data="gen:cases"),
+        ]
+    )
     if s.can_link():
         rows.append([InlineKeyboardButton("🔗 ربط ومقارنة بين المحاضرات", callback_data="gen:links")])
     if s.image_count():
@@ -1967,8 +2014,8 @@ def main_keyboard(s: Session) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🗂 Anki (.txt)", callback_data="gen:anki"),
         ],
     ]
-    if s.last_mode in ("mcq", "traps", "links", "saq", "mix"):
-        names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix"}
+    if s.last_mode in ("mcq", "traps", "links", "saq", "mix", "cases", "quick"):
+        names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "cases": "Cases", "quick": "مراجعة سريعة"}
         rows.append([InlineKeyboardButton(f"➕ أسئلة جديدة إضافية ({names[s.last_mode]})", callback_data=f"more:{s.last_mode}")])
 
     exports = []
@@ -2387,7 +2434,7 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
     text = build_lecture_text(targets)
     n_lec = len(targets)
     scope = s.label() if n_lec == 1 else f"{n_lec} محاضرات"
-    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki", "practical": "Practical"}
+    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki", "practical": "Practical", "cases": "Cases", "quick": "Quick Check"}
     await notify_admin(context, query.from_user, f"طلب توليد ({'المزيد من ' if more else ''}{names[mode]}) على [{scope}]")
     wait = await query.message.reply_text(f"⏳ جارٍ التحضير ({scope})... قد يستغرق الأمر حتى دقيقتين.", reply_markup=CANCEL_KB)
     message = query.message
@@ -2395,8 +2442,9 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
     n_options, anonymous, explain = settings["n_options"], settings["anonymous"], settings["explain"]
 
     try:
-        if mode in ("mcq", "traps", "links"):
-            seen = s.seen.get("mcq", [])
+        if mode in ("mcq", "traps", "links", "cases", "quick"):
+            # a first quick check must cover the main ideas even if other modes already asked about them
+            seen = [] if mode == "quick" and not more else s.seen.get("mcq", [])
             items = await produce_mcqs(text, n_lec, mode, MCQ_MORE if more else MCQ_FIRST, seen, n_options)
             if not items:
                 await safe_edit(wait, "لم أتمكن من توليد أسئلة صالحة هذه المرة. حاول مرة أخرى.")
