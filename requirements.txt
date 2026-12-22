@@ -7,3 +7,4 @@ pillow
 fpdf2
 requests
 telethon>=1.36,<2
+cryptg
