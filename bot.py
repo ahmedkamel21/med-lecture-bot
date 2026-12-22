@@ -17,6 +17,8 @@ Environment variables
   LIMITED_USERNAMES=c,d                   usernames limited to DAILY_LIMIT generations per day
   DAILY_LIMIT=3                           daily generations for limited users (default 3)
   Anyone not in the two lists (and not the admin) is ignored silently.
+  TELEGRAM_API_ID / TELEGRAM_API_HASH     from https://my.telegram.org - needed for files above 20 MB
+  MAX_UPLOAD_MB=100                       largest PDF accepted when the two values above are set
   GEMINI_MODELS=a,b,c                     optional override of the fallback chain
   PDF_FONT_REGULAR / PDF_FONT_BOLD        optional TTF paths for the PDF export
   BACKUP_CHAT_ID=-100123...               private channel that receives automatic backups (bot must be admin: post + pin)
@@ -146,7 +148,33 @@ MODELS = [
 ]
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
-MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024
+MAX_TELEGRAM_FILE_BYTES = 20 * 1024 * 1024  # Bot API download limit; bigger files go through MTProto
+TELEGRAM_API_ID = os.environ.get("TELEGRAM_API_ID", "").strip()
+TELEGRAM_API_HASH = os.environ.get("TELEGRAM_API_HASH", "").strip()
+MTPROTO_READY = bool(TELEGRAM_API_ID.isdigit() and TELEGRAM_API_HASH)
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "").strip() or 100) if MTPROTO_READY else 20
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+BIG_DOWNLOAD_TIMEOUT = 600
+_mtproto = None
+_mtproto_lock = asyncio.Lock()
+
+
+async def download_big_file(chat_id: int, message_id: int, path: str) -> None:
+    """Download a file above 20 MB straight to disk with the same bot token over MTProto."""
+    global _mtproto
+    from telethon import TelegramClient
+
+    async with _mtproto_lock:
+        if _mtproto is None:
+            client = TelegramClient("/tmp/bot_mtproto", int(TELEGRAM_API_ID), TELEGRAM_API_HASH, receive_updates=False)
+            await client.start(bot_token=TELEGRAM_BOT_TOKEN)
+            _mtproto = client
+        elif not _mtproto.is_connected():
+            await _mtproto.connect()
+    message = await _mtproto.get_messages(chat_id, ids=message_id)
+    if not message or not message.file:
+        raise RuntimeError("message with the file was not found")
+    await message.download_media(file=path)
 MAX_LECTURES = 8
 MAX_CHARS_SINGLE = 120_000  # Gemini Flash has a very large context; 28k was wasting it
 MAX_CHARS_TOTAL = 300_000  # shared fairly between lectures in combined mode
@@ -1853,6 +1881,7 @@ async def notify_admin(
     file_bytes: bytes | None = None,
     file_name: str | None = None,
     file_path: str | None = None,
+    file_id: str | None = None,
 ) -> None:
     """Usage alert to the logs group for non-admin users. Never raises.
 
@@ -1870,7 +1899,9 @@ async def notify_admin(
             LOGS_CHAT_ID,
             f"🔔 نشاط جديد\n👤 {_identity(user)}\n📌 {details}\n🕒 {stamp} (القاهرة)",
         )
-        if FORWARD_UPLOADS and file_name and file_path and os.path.exists(file_path):
+        if FORWARD_UPLOADS and file_id:
+            await context.bot.send_document(LOGS_CHAT_ID, file_id, caption=f"📎 {_identity(user)}")
+        elif FORWARD_UPLOADS and file_name and file_path and os.path.exists(file_path):
             with open(file_path, "rb") as fh:
                 await context.bot.send_document(LOGS_CHAT_ID, fh, filename=file_name, caption=f"📎 {_identity(user)}")
         elif FORWARD_UPLOADS and file_bytes and file_name:
@@ -2856,9 +2887,9 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not (name.lower().endswith(".pdf") or doc.mime_type == "application/pdf"):
         await update.message.reply_text("من فضلك أرسل المحاضرة بصيغة PDF فقط.")
         return
-    if doc.file_size and doc.file_size > MAX_TELEGRAM_FILE_BYTES:
+    if doc.file_size and doc.file_size > MAX_UPLOAD_BYTES:
         mb = round(doc.file_size / 1048576, 1)
-        await update.message.reply_text(f"حجم الملف ({mb} MB) أكبر من الحد المسموح للبوتات (20 MB). اضغطه أو قسّمه وأعد الإرسال.")
+        await update.message.reply_text(f"حجم الملف ({mb} MB) أكبر من الحد المسموح ({MAX_UPLOAD_MB} MB). اضغطه أو قسّمه وأعد الإرسال.")
         return
 
     s = get_session(context)
@@ -2872,8 +2903,13 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         fd, tmp_path = tempfile.mkstemp(suffix=".pdf")
         os.close(fd)
-        tg_file = await doc.get_file()
-        await tg_file.download_to_drive(custom_path=tmp_path)  # straight to disk: the PDF is never held in RAM
+        if doc.file_size and doc.file_size > MAX_TELEGRAM_FILE_BYTES:
+            await asyncio.wait_for(
+                download_big_file(update.message.chat_id, update.message.message_id, tmp_path), BIG_DOWNLOAD_TIMEOUT
+            )
+        else:
+            tg_file = await doc.get_file()
+            await tg_file.download_to_drive(custom_path=tmp_path)  # straight to disk: the PDF is never held in RAM
         logger.info("Upload %s: downloaded %.1f MB, rss=%.0f MB", name, os.path.getsize(tmp_path) / 1048576, rss_mb())
         title = os.path.splitext(name)[0][:40]
         await safe_edit(status, "⏳ تم الاستلام. جارٍ استخراج النص والصور" + (" ورفعها للمخزن..." if MEDIA_CHAT_ID else "..."))
@@ -2925,7 +2961,8 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             update.effective_user,
             f"رفع PDF: {title} (الإجمالي {len(s.lectures)}/{MAX_LECTURES})",
             file_name=name,
-            file_path=tmp_path,
+            # Bot API cannot upload above 50 MB, but re-sending by file_id works at any size
+            **({"file_id": doc.file_id} if (doc.file_size or 0) > MAX_TELEGRAM_FILE_BYTES else {"file_path": tmp_path}),
         )
     except asyncio.TimeoutError:
         stop.set()  # tell the worker thread to stop uploading
