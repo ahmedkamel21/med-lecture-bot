@@ -4,6 +4,8 @@ Pipeline: PDF lectures -> text -> Gemini (structured JSON via pydantic schemas)
 -> validated items -> Telegram quiz polls / spoiler messages / PDF / Anki file.
 Practical mode: PDF images (PyMuPDF) -> Gemini vision (finds + boxes each specimen) -> Pillow crop
 -> cropped photo + quiz poll for every specimen.
+"عملي" mode: same specimen detection -> an MCQ about what the lecture EXPLAINS about that specimen (not "identify")
+(plus a share of identification questions) -> checked in code and by an independent blind review -> photo + quiz poll. A question failing any check is dropped.
 
 Environment variables
   TELEGRAM_BOT_TOKEN                      required
@@ -27,6 +29,9 @@ Environment variables
   PRACTICAL_MIN_CONFIDENCE=75             minimum model confidence (0-100) to keep a practical question
   PRACTICAL_ALLOW_UNLABELED=0|1           1 = also keep specimens that no slide text names (less reliable)
   PRACTICAL_CROP=1|0                      crop each specimen out of its slide before sending (default 1)
+  AMALY_IDENTIFY_PERCENT=30               share of "identify the picture" questions in "عملي" mode (0-100)
+  PRACTICAL_RESCUE=1|0                    second, batched pass for pictures that got no question (default 1)
+  RESCUE_BATCH=5                          pictures per rescue request (default 5): higher = fewer tokens
   MEDIA_CHAT_ID=-100123...                private group/channel used as an IMAGE STORE (bot must be able to post).
                                           While a PDF is read, pictures are packed into zip files of IMAGE_BATCH pictures,
                                           posted there, and dropped from RAM; only the zip's file_id is kept. Practical mode
@@ -40,6 +45,7 @@ import asyncio
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+import functools
 import gc
 import gzip
 import hashlib
@@ -204,6 +210,11 @@ MAX_ASPECT = 5.0  # ignore banners and thin strips
 PRACTICAL_CONCURRENCY = _env_int("PRACTICAL_CONCURRENCY") or 3
 PRACTICAL_CROP = os.environ.get("PRACTICAL_CROP", "1") != "0"
 MAX_SPECIMENS_PER_IMAGE = 4
+PRACTICAL_RESCUE = os.environ.get("PRACTICAL_RESCUE", "1") != "0"
+RESCUE_BATCH = max(1, min(_env_int("RESCUE_BATCH") or 5, 8))
+RESCUE_CONTEXT_CHARS = 2_500  # lecture text sent per picture in the rescue pass
+_pct = _env_int("AMALY_IDENTIFY_PERCENT")
+AMALY_IDENTIFY_PERCENT = 30 if _pct is None else max(0, min(_pct, 100))  # 0 is a valid choice
 MAX_PRACTICAL_QUESTIONS = 500
 
 MCQ_FIRST, MCQ_MORE = 30, 15
@@ -522,6 +533,72 @@ IDENTIFICATION RULES (accuracy matters more than quantity: a wrong answer key ha
 """
 
 
+AMALY_PROMPT = """Write ONE practical-exam MCQ about the attached picture. The picture shows: {specimen}.
+The student must first recognise the picture, then answer about something the lecture EXPLAINS about it (for example: infective or diagnostic stage, mode of transmission, habitat, life cycle, pathogenesis, clinical features, complications, laboratory diagnosis, treatment, function, mechanism).
+
+RULES
+- NEVER ask to identify, name or recognise what is shown.
+- The question must depend on the picture: refer to it as "the organism shown", "the stage shown", "the structure shown" and so on. NEVER write its name (genus, species or diagnosis) in the question or in any option.
+- The correct answer must be stated explicitly in the LECTURE EXCERPT, about this exact specimen. No outside knowledge. Do not move a fact from another organism or stage to this one.
+- fact_quote: the sentence or line of the LECTURE EXCERPT that proves the correct answer, copied character for character, one continuous piece.
+- Exactly one option may be correct. Every wrong option must be clearly false for this specimen (not merely unmentioned, and not another true fact about it).
+- question: one direct question, max 200 characters.
+- correct_answer and distractors: exactly {n_wrong} distractors, short, same category, max 90 characters each.
+- explanation: max 170 characters, why the answer is right.
+- If the excerpt explains nothing testable about this specimen, set usable to false.
+{comment_rule}
+- English only, plain text. Do not mention slides or lectures in the question or options.
+"""
+
+AMALY_CHECK_PROMPT = """You are a strict external examiner reviewing an MCQ before students see it. You are NOT told the intended answer. Look at the picture and the LECTURE EXCERPT and judge it yourself.
+- specimen_name: what the picture shows (organism AND stage/form), using the wording of LECTURE VOCABULARY when it exists there. Empty if you are not sure.
+- best_option: the number of the correct option, or 0 if none is correct or you cannot tell.
+- other_acceptable: numbers of any OTHER options a knowledgeable student could also defend as correct.
+- supported: true only if the lecture excerpt explicitly states the fact that makes best_option correct, about this exact specimen.
+- needs_picture: true only if the question is about what the picture shows and the picture matches the question.
+- gives_away: true if text visible in the picture, or the wording of the question or options, reveals the specimen name or the answer.
+- flawed: true if the question is ambiguous, medically wrong, contradicts standard medical knowledge, or is only asking to identify the picture.
+"""
+
+
+AMALY_ID_CHECK_PROMPT = """You are a strict external examiner reviewing a picture-identification MCQ before students see it. You are NOT told the intended answer. Look at the picture and judge it yourself.
+- specimen_name: what the picture shows (organism AND stage/form), using the wording of LECTURE VOCABULARY when it exists there. Empty if you are not sure.
+- best_option: the number of the correct option, or 0 if none is correct or you cannot tell.
+- other_acceptable: numbers of any OTHER options that cannot be ruled out from this picture.
+- supported: true only if the lecture excerpt names the specimen of best_option.
+- needs_picture: true only if the picture clearly shows what the question asks about.
+- gives_away: true if text visible in the picture, or the question itself (not the list of options), reveals the answer.
+- flawed: true if the question is ambiguous, scientifically wrong, or the picture is too unclear to answer.
+"""
+
+
+RESCUE_PROMPT = """Several numbered lecture pictures follow, each with its own CONTEXT (lecture text). A first pass produced no question for them. For EVERY picture that is educationally important (specimen, clinical photo, radiograph, gross or histology picture, life cycle, mechanism diagram, chart, comparison figure) write ONE MCQ. Set kind to "skip" only for logos, decorations, title art, or when the context truly explains nothing testable about it.
+
+For each picture return:
+- image: its number.
+- kind: "identify" (name what is shown), "apply" (a fact the context EXPLAINS about what is shown, or what the diagram/chart shows) or "skip". Follow the PREFERRED kind of the picture; switch to the other kind only if the preferred one is impossible.
+- is_specimen: true for a real specimen / diagnostic picture, false for diagrams, charts and schemes.
+- specimen_name: organism AND stage / diagnosis shown, written as in the context. Empty if the picture has no single name or you are not sure.
+- box_2d: [ymin, xmin, ymax, xmax] (0-1000) of the part to show the student, EXCLUDING titles and captions that reveal the answer. Keep the labels a diagram needs, unless they give the answer away.
+- question: max 200 characters, answerable only by looking at the picture. For "apply" never write the specimen name in the question or options, and never ask to identify it.
+- correct_answer, distractors (exactly {n_wrong}, clearly wrong, same category, max 90 characters), explanation (max 170 characters).
+- fact_quote: one continuous piece copied character for character from the CONTEXT that proves the correct answer (for "identify": the text naming it).
+Never use knowledge that the context does not support. English, plain text.
+"""
+
+RESCUE_CHECK_PROMPT = """You are a strict external examiner reviewing several picture MCQs before students see them. You are NOT told the intended answers. Judge each ITEM alone, from its picture and its CONTEXT.
+For each item return:
+- image: the item number.
+- specimen_name: what the picture shows (organism AND stage / diagnosis). Empty if it has no single name or you are not sure.
+- best_option: number of the correct option, 0 if none is correct or you cannot tell.
+- other_acceptable: numbers of any OTHER options that could also be defended.
+- supported: true only if the CONTEXT states the fact that makes best_option correct.
+- needs_picture: true only if the question is about what the picture shows and the picture matches it.
+- gives_away: true if text visible in the picture, or the question itself, reveals the answer.
+- flawed: true if the question is ambiguous or scientifically wrong.
+"""
+
+
 def build_summary_prompt(lecture_text: str, n_lectures: int) -> str:
     multi = (
         "Several lectures are provided: integrate them into one coherent sheet and highlight cross-lecture connections."
@@ -636,6 +713,58 @@ class NameList(BaseModel):
 
 class PracticalResult(BaseModel):
     specimens: list[PracticalSpecimen]
+
+
+class AmalyMCQ(BaseModel):
+    usable: bool
+    question: str
+    correct_answer: str
+    distractors: list[str]
+    explanation: str
+    fact_quote: str
+    comment: str
+
+
+class AmalyCheck(BaseModel):
+    specimen_name: str
+    best_option: int
+    other_acceptable: list[int]
+    supported: bool
+    needs_picture: bool
+    gives_away: bool
+    flawed: bool
+
+
+class RescueItem(BaseModel):
+    image: int
+    kind: str
+    is_specimen: bool
+    specimen_name: str
+    box_2d: list[int]
+    question: str
+    correct_answer: str
+    distractors: list[str]
+    explanation: str
+    fact_quote: str
+
+
+class RescueBatch(BaseModel):
+    items: list[RescueItem]
+
+
+class RescueReview(BaseModel):
+    image: int
+    specimen_name: str
+    best_option: int
+    other_acceptable: list[int]
+    supported: bool
+    needs_picture: bool
+    gives_away: bool
+    flawed: bool
+
+
+class RescueReviewBatch(BaseModel):
+    reviews: list[RescueReview]
 
 
 class AnkiCard(BaseModel):
@@ -2029,6 +2158,7 @@ def main_keyboard(s: Session) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton("🔗 ربط ومقارنة بين المحاضرات", callback_data="gen:links")])
     if s.image_count():
         rows.append([InlineKeyboardButton(f"🔬 Practical (صور + Quiz) - {s.image_count()} صورة", callback_data="gen:practical")])
+        rows.append([InlineKeyboardButton("🧪 عملي (MCQ على الصور)", callback_data="gen:amaly")])
     rows += [
         [
             InlineKeyboardButton("✍️ SAQ", callback_data="gen:saq"),
@@ -2127,6 +2257,7 @@ WELCOME = (
     "• SAQ: أسئلة قصيرة، والإجابات النموذجية مخفية (اضغط لإظهارها)\n"
     "• Mix: MCQ + SAQ للاختبار الذاتي\n"
     "• Practical: ابعت محاضرة العملي فيطلّع كل الصور كأسئلة Identify (صورة + Quiz) مرة واحدة\n"
+    "• عملي: أسئلة MCQ مع صورة لكل سؤال، أغلبها عن الكلام المشروح في المحاضرة والمرتبط بالصورة، وجزء منها تعرّف على الصورة\n"
     "• ملخص PDF / بطاقات Anki جاهزة للاستيراد\n\n"
     "الأوامر: /status حالة الجلسة، /settings إعدادات الأسئلة، /clear مسح كل شيء، /cancel إلغاء الطلب الجاري، /help هذه الرسالة."
 )
@@ -2319,7 +2450,7 @@ async def make_practical_item(
     return items, False
 
 
-async def produce_practical(images: list[dict], progress=None, vocab: str = "", bot=None, sink=None, n_options: int = 4) -> tuple[list[dict] | int, int]:
+async def produce_practical(images: list[dict], progress=None, vocab: str = "", bot=None, sink=None, n_options: int = 4, maker=None, prefer=None, report: dict | None = None) -> tuple[list[dict] | int, int]:
     """Returns (questions, number of images that could not be analysed).
 
     With `sink` (an async callable taking a list of items), every group's questions are handed to it as soon as
@@ -2336,7 +2467,12 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
 
     async def one(img: dict, jpg: bytes | None) -> tuple[list[dict], bool]:
         nonlocal done
-        result = ([], True) if jpg is None else await make_practical_item(sem, img, jpg, abort, vocab, n_options)
+        if jpg is None:
+            result = ([], True)
+        elif is_blank_picture(jpg):
+            result = ([], False)
+        else:
+            result = await (maker or make_practical_item)(sem, img, jpg, abort, vocab, n_options)
         done += 1
         if progress and (done % 10 == 0 or done == total):
             await progress(done, total)
@@ -2347,6 +2483,44 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
     sent_count = 0
     failed_count = 0
     fetching: asyncio.Task | None = asyncio.create_task(fetch_group(bot, groups[0])) if groups else None
+    leftovers: list[tuple[dict, bytes]] = []  # pictures still without a question
+    missed: list[int] = []  # their page numbers, reported to the user
+
+    async def emit(items_: list[dict]) -> None:
+        nonlocal sent_count
+        fresh: list[dict] = []
+        for it in items_:
+            digest = hashlib.md5(it["jpg"]).hexdigest()
+            if digest in seen_streamed or sent_count + len(fresh) >= MAX_PRACTICAL_QUESTIONS:
+                continue
+            seen_streamed.add(digest)
+            fresh.append(it)
+        if fresh:
+            await sink(fresh)
+            sent_count += len(fresh)
+
+    async def rescue(everything: bool = False) -> None:
+        while leftovers and (everything or len(leftovers) >= RESCUE_BATCH):
+            batch = leftovers[:RESCUE_BATCH]
+            del leftovers[:RESCUE_BATCH]
+            got: list[dict] = []
+            if not abort.is_set():
+                kinds = [prefer() if prefer else "identify" for _ in batch]
+                try:
+                    got = await rescue_batch(batch, kinds, vocab, n_options)
+                except QuotaExhausted as e:
+                    abort.set()
+                    logger.warning("Rescue pass stopped, quota exhausted: %s", str(e)[:120])
+                except GenerationError as e:
+                    logger.warning("Rescue batch failed: %s", str(e)[:120])
+            pages = Counter(it["page"] for it in got)
+            for img, _jpg in batch:
+                if pages[img["page"]]:
+                    pages[img["page"]] -= 1
+                else:
+                    missed.append(img["page"])
+            await emit(got)
+
     try:
         for i, group in enumerate(groups):
             if abort.is_set():  # quota gone: do not download the rest
@@ -2358,29 +2532,30 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
             if PRACTICAL_PREFETCH and i + 1 < len(groups):
                 fetching = asyncio.create_task(fetch_group(bot, groups[i + 1]))
             group_results = await asyncio.gather(*(one(img, jpg) for img, jpg in zip(group, data)))
-            del data
+            data_list, data = data, None
             if sink is None:
                 results.extend(group_results)
             else:
-                fresh: list[dict] = []
-                for items_, bad_ in group_results:
+                for img, jpg, (items_, bad_) in zip(group, data_list, group_results):
                     failed_count += 1 if bad_ else 0
-                    for it in items_:
-                        digest = hashlib.md5(it["jpg"]).hexdigest()
-                        if digest in seen_streamed or sent_count + len(fresh) >= MAX_PRACTICAL_QUESTIONS:
-                            continue
-                        seen_streamed.add(digest)
-                        fresh.append(it)
-                if fresh:
-                    await sink(fresh)
-                    sent_count += len(fresh)
-                del fresh, group_results
+                    await emit(items_)
+                    if not items_ and not bad_ and jpg is not None and not is_blank_picture(jpg):
+                        if PRACTICAL_RESCUE:
+                            leftovers.append((img, jpg))
+                        else:
+                            missed.append(img["page"])
+                await rescue()
+                del group_results
             if not PRACTICAL_PREFETCH and i + 1 < len(groups):
                 fetching = asyncio.create_task(fetch_group(bot, groups[i + 1]))
+        if sink is not None:
+            await rescue(everything=True)
     finally:
         if fetching is not None and not fetching.done():
             fetching.cancel()
 
+    if report is not None:
+        report["missed_pages"] = sorted(set(missed))
     if sink is not None:
         return sent_count, failed_count
     failed = sum(1 for _, bad in results if bad)
@@ -2394,6 +2569,297 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
             seen_hashes.add(digest)
             out.append(it)
     return out[:MAX_PRACTICAL_QUESTIONS], failed
+
+
+# ---------------------------------------------------------------------------
+# "عملي": MCQs about what the lecture explains, attached to the matching picture
+# ---------------------------------------------------------------------------
+AMALY_EXCERPT_CHARS = 6_000  # sent twice per question: keep it small
+_IDENTIFY_STEM = re.compile(
+    r"\b(?:identify|recogni[sz]e|name (?:this|the)|what is (?:shown|this|seen|the arrowed)|"
+    r"(?:what|which) (?:organism|parasite|species|structure|specimen|stage|form|cell|lesion) (?:is|does this) "
+    r"(?:shown|this|seen|represent|show))\b",
+    re.I,
+)
+
+
+def _name_words(name: str) -> list[str]:
+    """Distinctive words of a specimen name ('Giardia lamblia cyst' -> giardia, lamblia)."""
+    return [w for w in _norm(name).split() if len(w) > 3 and w not in _GENERIC_WORDS] or _norm(name).split()
+
+
+def expand_genus(name: str, context: str) -> str:
+    """'G. lamblia cyst' -> 'Giardia G. lamblia cyst' when the lecture spells the genus out."""
+    m = re.match(r"\s*([A-Za-z])\.\s*([A-Za-z]{3,})", name)
+    if m:
+        full = re.search(rf"\b({m[1]}[a-z]{{3,}})\s+{m[2]}\b", context, re.I)
+        if full:
+            return f"{full[1]} {name}"
+    return name
+
+
+def reveals_name(text: str, name: str) -> bool:
+    words, found = _name_words(name), set(_norm(text).split())
+    return bool(words) and (all(w in found for w in words) or any(len(w) >= 6 and w in found for w in words))
+
+
+def lecture_excerpt(lecture_text: str, name: str, slide_text: str) -> str:
+    """The picture's own slide + the slides that mention the specimen (and the slide right after each of them)."""
+    pages = [p for p in lecture_text.split("\n\n") if p.strip()]
+    words = _name_words(name)
+    hits = [i for i, p in enumerate(pages) if any(w in _norm(p).split() for w in words)]
+    order = list(dict.fromkeys(hits + [i + 1 for i in hits if i + 1 < len(pages)]))
+    chosen: set[int] = set()
+    size = len(slide_text)
+    for i in order:
+        if size + len(pages[i]) <= AMALY_EXCERPT_CHARS:
+            chosen.add(i)
+            size += len(pages[i])
+    return "\n\n".join(p for p in [slide_text, *(pages[i] for i in sorted(chosen))] if p)
+
+
+def quote_in_text(quote: str, text: str) -> bool:
+    q = _norm(quote)
+    return len(q) >= 20 and len(q.split()) >= 4 and f" {q} " in f" {_norm(text)} "
+
+
+def finalize_amaly(m: AmalyMCQ, specimen: str, excerpt: str, n_options: int = 4) -> dict | None:
+    """Code checks only (no model): anything doubtful is dropped."""
+    question, correct = clean_inline(m.question), clean_inline(m.correct_answer)
+    if not m.usable or not question or not correct or len(question) > POLL_QUESTION_MAX - 10:
+        return None
+    if _IDENTIFY_STEM.search(question) or not quote_in_text(m.fact_quote, excerpt):
+        return None
+    wrong = _usable_distractors(correct, m.distractors, False)
+    if len(wrong) < n_options - 1 or len(correct) > POLL_OPTION_MAX:
+        return None
+    options = [correct, *wrong[: n_options - 1]]
+    if any(reveals_name(t, specimen) for t in [question, *options]):
+        return None
+    random.shuffle(options)
+    return {
+        "question": question,
+        "options": options,
+        "correct": options.index(correct),
+        "quick": truncate(clean_inline(m.explanation), POLL_EXPLANATION_MAX - 5),
+        "comment": truncate(clean_inline(m.comment), 60),
+    }
+
+
+def passes_review(check: AmalyCheck, item: dict, specimen: str) -> bool:
+    """The blind reviewer must reach the same specimen and the same single answer."""
+    name = check.specimen_name
+    return (
+        evidence_supports(name, specimen, name)
+        and check.best_option == item["correct"] + 1
+        and not [n for n in check.other_acceptable if n != check.best_option]
+        and check.supported
+        and check.needs_picture
+        and not check.gives_away
+        and not check.flawed
+    )
+
+
+def identify_turn(counter: list[int]) -> bool:
+    """Spreads AMALY_IDENTIFY_PERCENT identification questions evenly over the specimens of one run."""
+    n = counter[0]
+    counter[0] += 1
+    # +50 starts mid-cycle, so even a small set gets its share
+    return ((n + 1) * AMALY_IDENTIFY_PERCENT + 50) // 100 > (n * AMALY_IDENTIFY_PERCENT + 50) // 100
+
+
+async def make_amaly_item(
+    sem: asyncio.Semaphore, img: dict, jpg: bytes, abort: asyncio.Event, vocab: str = "", n_options: int = 4,
+    counter: list[int] | None = None,
+) -> tuple[list[dict], bool]:
+    """One slide image -> (0..N reviewed MCQs with the cropped picture, failed?)."""
+    async with sem:
+        if abort.is_set():
+            return [], True
+        items: list[dict] = []
+        failed = False
+        try:
+            res = await generate_structured(
+                [
+                    types.Part.from_bytes(data=jpg, mime_type="image/jpeg"),
+                    f"{PRACTICAL_PROMPT}\n\nLECTURE VOCABULARY (valid names):\n{vocab or '(none)'}"
+                    f"\n\nNEAREST TEXT BLOCKS (closest to this picture first):\n{img.get('caption') or '(none)'}"
+                    f"\n\nCURRENT SLIDE TEXT:\n{img.get('text') or '(none)'}"
+                    f"\n\nNEIGHBOURING SLIDES (often about other organisms):\n{img.get('near_text') or '(none)'}",
+                ],
+                PracticalResult,
+                0.1,
+            )
+            haystack = " ".join(str(img.get(k) or "") for k in ("caption", "text", "near_text"))
+            for spec in res.specimens[:MAX_SPECIMENS_PER_IMAGE]:
+                name = clean_inline(spec.correct_answer)
+                # always require the slide text to name the specimen (PRACTICAL_ALLOW_UNLABELED is ignored here)
+                if not name or spec.confidence < PRACTICAL_MIN_CONFIDENCE or not evidence_supports(spec.evidence, name, haystack):
+                    continue
+                crop = await asyncio.to_thread(crop_specimen, jpg, list(spec.box_2d)) if PRACTICAL_CROP else jpg
+                part = types.Part.from_bytes(data=crop, mime_type="image/jpeg")
+                full_name = expand_genus(name, f"{haystack} {vocab} {img.get('lecture_text') or ''}")
+                excerpt = lecture_excerpt(img.get("lecture_text") or "", full_name, img.get("text") or "")
+                identify = identify_turn(counter if counter is not None else [0])
+                if identify:
+                    await fill_distractors([spec], n_options, vocab=vocab)
+                    item = finalize_practical(spec, haystack, n_options)
+                    if item:
+                        item.pop("box")
+                        if len(item["options"]) != n_options or reveals_name(item["question"], full_name):
+                            item = None
+                else:
+                    prompt = AMALY_PROMPT.format(specimen=name, n_wrong=n_options - 1, comment_rule=COMMENT_RULE)
+                    draft = await generate_structured([part, f"{prompt}\nLECTURE EXCERPT\n{excerpt}"], AmalyMCQ, 0.3)
+                    item = finalize_amaly(draft, full_name, excerpt, n_options)
+                if not item:
+                    logger.info("Amaly question dropped by code checks (page %s)", img.get("page"))
+                    continue
+                numbered = "\n".join(f"{i}. {o}" for i, o in enumerate(item["options"], 1))
+                check = await generate_structured(
+                    [
+                        part,
+                        f"{AMALY_ID_CHECK_PROMPT if identify else AMALY_CHECK_PROMPT}\nQUESTION\n{item['question']}\n{numbered}"
+                        f"\n\nLECTURE VOCABULARY\n{vocab or '(none)'}\n\nLECTURE EXCERPT\n{excerpt}",
+                    ],
+                    AmalyCheck,
+                    0.0,
+                )
+                if not passes_review(check, item, name):
+                    logger.info("Amaly question rejected by the reviewer (page %s)", img.get("page"))
+                    continue
+                item["jpg"] = crop
+                item["page"] = img["page"]
+                items.append(item)
+        except QuotaExhausted as e:
+            abort.set()
+            failed = True
+            logger.warning("Amaly aborted, daily quota exhausted (page %s): %s", img.get("page"), str(e)[:120])
+        except GenerationError as e:  # an unreviewed question is never sent
+            failed = True
+            logger.warning("Amaly item failed (page %s): %s", img.get("page"), str(e)[:120])
+    return items, failed
+
+
+# ---------------------------------------------------------------------------
+# Rescue pass: pictures with no question get a second chance, several per request
+# ---------------------------------------------------------------------------
+def is_blank_picture(jpg: bytes) -> bool:
+    """Free local check (no tokens): an almost single-colour picture cannot carry a question."""
+    try:
+        low, high = Image.open(io.BytesIO(jpg)).convert("L").getextrema()
+        return high - low < 25
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def rescue_context(img: dict) -> str:
+    """The picture's slide + the lecture pages closest to it (matched by words, else by page number)."""
+    slide = "\n".join(str(img.get(k) or "") for k in ("caption", "text"))
+    pages = [p for p in str(img.get("lecture_text") or "").split("\n\n") if p.strip()]
+    extra: list[str] = []
+    if pages:
+        words = _tokens(slide)
+        best = max(range(len(pages)), key=lambda i: len(words & _tokens(pages[i])))
+        if not words & _tokens(pages[best]):
+            best = max(0, min(int(img.get("page") or 1) - 1, len(pages) - 1))
+        size = len(slide)
+        for i in (best, best + 1, best - 1, best + 2, best - 2):
+            if 0 <= i < len(pages) and size + len(pages[i]) <= RESCUE_CONTEXT_CHARS:
+                extra.append(pages[i])
+                size += len(pages[i])
+    return "\n".join([slide, *extra, str(img.get("near_text") or "")])
+
+
+def name_in_text(name: str, text: str) -> bool:
+    """Species and stage words all occur in the text (not necessarily on one line)."""
+    words = [w for w in _norm(name).split() if len(w) > 3 and w not in _GENERIC_WORDS]
+    species = words[1:] if len(words) >= 2 else words
+    found = _norm(text)
+    if not species:
+        return bool(_norm(name)) and f" {_norm(name)} " in f" {found} "
+    return all(w in found.split() for w in species) and all(st in found for st in _STAGE_STEMS if st in _norm(name))
+
+
+def finalize_rescue(r: RescueItem, context: str, n_options: int = 4) -> dict | None:
+    name = clean_inline(r.specimen_name)
+    full = expand_genus(name, context)
+    if r.kind == "apply":
+        draft = AmalyMCQ(
+            usable=True, question=r.question, correct_answer=r.correct_answer, distractors=r.distractors,
+            explanation=r.explanation, fact_quote=r.fact_quote, comment="",
+        )
+        return finalize_amaly(draft, full, context, n_options)
+    if r.kind != "identify":
+        return None
+    question, correct = clean_inline(r.question), clean_inline(r.correct_answer)
+    wrong = _usable_distractors(correct, r.distractors, False)
+    if not question or not correct or len(correct) > POLL_OPTION_MAX or len(wrong) < n_options - 1:
+        return None
+    if len(question) > POLL_QUESTION_MAX - 10 or reveals_name(question, full) or not name_in_text(correct, context):
+        return None
+    options = [correct, *wrong[: n_options - 1]]
+    random.shuffle(options)
+    return {
+        "question": question,
+        "options": options,
+        "correct": options.index(correct),
+        "quick": truncate(clean_inline(r.explanation), POLL_EXPLANATION_MAX - 5),
+        "comment": "",
+    }
+
+
+def passes_rescue_review(check: RescueReview, item: dict, r: RescueItem) -> bool:
+    # a picture that must be identified (or is a named specimen) also needs the reviewer to see the same thing
+    name = clean_inline(r.correct_answer if r.kind == "identify" else r.specimen_name)
+    if r.is_specimen and name and not evidence_supports(check.specimen_name, name, check.specimen_name):
+        return False
+    return (
+        check.best_option == item["correct"] + 1
+        and not [n for n in check.other_acceptable if n != check.best_option]
+        and check.supported
+        and check.needs_picture
+        and not check.gives_away
+        and not check.flawed
+    )
+
+
+async def rescue_batch(
+    batch: list[tuple[dict, bytes]], prefer: list[str], vocab: str = "", n_options: int = 4
+) -> list[dict]:
+    """One writing request + one blind review request for up to RESCUE_BATCH pictures."""
+    contexts = [rescue_context(img) for img, _ in batch]
+    contents: list = [RESCUE_PROMPT.format(n_wrong=n_options - 1) + f"\nLECTURE VOCABULARY\n{vocab or '(none)'}"]
+    for n, ((_img, jpg), context) in enumerate(zip(batch, contexts), 1):
+        contents += [f"PICTURE {n} (PREFERRED kind: {prefer[n - 1]})", types.Part.from_bytes(data=jpg, mime_type="image/jpeg"), f"CONTEXT {n}:\n{context}"]
+    res = await generate_structured(contents, RescueBatch, 0.2)
+
+    drafts: dict[int, tuple[RescueItem, dict]] = {}
+    review: list = [RESCUE_CHECK_PROMPT + f"\nLECTURE VOCABULARY\n{vocab or '(none)'}"]
+    for r in res.items:
+        if not 1 <= r.image <= len(batch) or r.image in drafts:
+            continue
+        item = finalize_rescue(r, contexts[r.image - 1], n_options)
+        if not item:
+            continue
+        img, jpg = batch[r.image - 1]
+        item["jpg"] = await asyncio.to_thread(crop_specimen, jpg, list(r.box_2d)) if PRACTICAL_CROP else jpg
+        item["page"] = img["page"]
+        drafts[r.image] = (r, item)
+        numbered = "\n".join(f"{i}. {o}" for i, o in enumerate(item["options"], 1))
+        review += [
+            f"ITEM {r.image}",
+            types.Part.from_bytes(data=item["jpg"], mime_type="image/jpeg"),
+            f"QUESTION {item['question']}\n{numbered}\nCONTEXT:\n{contexts[r.image - 1]}",
+        ]
+    if not drafts:
+        return []
+    checks = await generate_structured(review, RescueReviewBatch, 0.0)
+    verdicts = {c.image: c for c in checks.reviews}
+    return [
+        item for n, (r, item) in sorted(drafts.items())
+        if n in verdicts and passes_rescue_review(verdicts[n], item, r)
+    ]
 
 
 async def build_catalog(lecture_text: str) -> str:
@@ -2452,14 +2918,14 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
     if mode != "practical" and sum(len(t.text.strip()) for t in targets) < 200:
         await query.message.reply_text("المحاضرات الحالية ما فيهاش نص كفاية (صور فقط). استخدم زر Practical.", reply_markup=main_keyboard(s))
         return False
-    if mode == "practical" and not s.image_count():
+    if mode in ("practical", "amaly") and not s.image_count():
         await query.message.reply_text("لا توجد صور في المحاضرات الحالية. أرسل PDF يحتوي صورًا (محاضرة العملي).", reply_markup=main_keyboard(s))
         return False
 
     text = build_lecture_text(targets)
     n_lec = len(targets)
     scope = s.label() if n_lec == 1 else f"{n_lec} محاضرات"
-    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki", "practical": "Practical", "cases": "Cases", "quick": "Quick Check"}
+    names = {"mcq": "MCQ", "traps": "MCQ Traps", "links": "Cross-Links", "saq": "SAQ", "mix": "Mix", "summary": "Summary", "anki": "Anki", "practical": "Practical", "cases": "Cases", "quick": "Quick Check", "amaly": "عملي"}
     await notify_admin(context, query.from_user, f"طلب توليد ({'المزيد من ' if more else ''}{names[mode]}) على [{scope}]")
     wait = await query.message.reply_text(f"⏳ جارٍ التحضير ({scope})... قد يستغرق الأمر حتى دقيقتين.", reply_markup=CANCEL_KB)
     message = query.message
@@ -2490,8 +2956,9 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
                 reply_markup=main_keyboard(s),
             )
 
-        elif mode == "practical":
-            images = [img for lec in targets for img in lec.images][:MAX_PRACTICAL_IMAGES]
+        elif mode in ("practical", "amaly"):
+            amaly = mode == "amaly"
+            images = [{**img, "lecture_text": lec.text} for lec in targets for img in lec.images][:MAX_PRACTICAL_IMAGES]
 
             async def progress(done: int, total: int) -> None:
                 await safe_edit(wait, f"⏳ تحليل الصور... {done}/{total}", CANCEL_KB)
@@ -2506,17 +2973,29 @@ async def run_generation(query, context: ContextTypes.DEFAULT_TYPE, s: Session, 
                 await send_practical(message, batch_items, start=sent + 1, anonymous=anonymous, explain=explain, used=used_comments)
                 sent += len(batch_items)
 
-            _count, failed = await produce_practical(images, progress, vocab, context.bot, sink, n_options)
+            counter = [0]  # shared by both passes so the identify / apply mix holds
+            maker = functools.partial(make_amaly_item, counter=counter) if amaly else None
+            prefer = (lambda: "identify" if identify_turn(counter) else "apply") if amaly else None
+            report: dict = {}
+            _count, failed = await produce_practical(
+                images, progress, vocab, context.bot, sink, n_options, maker, prefer, report
+            )
             if not sent:
                 if failed:
                     await safe_edit(wait, "⚠️ تعذر تحليل الصور (حصة Gemini خلصت أو الصور مش متاحة في المخزن). انتظر دقائق أو حاول لاحقًا، أو فعّل الدفع في Google AI Studio.")
+                elif amaly:
+                    await safe_edit(wait, "مطلعش أي سؤال عدّى المراجعة. وضع عملي محتاج صور اسمها مكتوب في الشريحة وكلام مشروح عنها في المحاضرة.")
                 else:
                     await safe_edit(wait, "لم أجد عينات مؤكدة بنص المحاضرة. البوت يتجاهل أي صورة لا يجد اسمها مكتوبًا بجانبها لتفادي إجابة خاطئة.")
                 return False
             note = f"\n⚠️ تعذر تحليل {failed} صورة (حد استخدام Gemini أو خطأ في تحميلها من المخزن). جرّب الزر مرة تانية لاحقًا." if failed else ""
-            await safe_edit(wait, f"✅ تم إرسال {sent} سؤال من {len(images)} صورة (العينات اتقصّت والصور اللي مش عينات اتخطّت).{note}")
+            skipped = "الأسئلة اللي معدّتش المراجعة اتشالت" if amaly else "العينات اتقصّت والصور اللي مش عينات اتخطّت"
+            pages = report.get("missed_pages") or []
+            if pages:
+                note += f"\nℹ️ صور من غير سؤال (مش مهمة أو معدّتش المراجعة) في صفحات: {', '.join(map(str, pages[:30]))}{'…' if len(pages) > 30 else ''}"
+            await safe_edit(wait, f"✅ تم إرسال {sent} سؤال من {len(images)} صورة ({skipped}).{note}")
             await message.reply_text(
-                f"تم إرسال {sent} سؤال Practical. {' بعد الإجابة يظهر الشرح تلقائيًا.' if explain else ''}{note}",
+                f"تم إرسال {sent} سؤال {names[mode]}. {' بعد الإجابة يظهر الشرح تلقائيًا.' if explain else ''}{note}",
                 reply_markup=main_keyboard(s),
             )
 
