@@ -32,6 +32,9 @@ Environment variables
   AMALY_IDENTIFY_PERCENT=30               share of "identify the picture" questions in "عملي" mode (0-100)
   PRACTICAL_RESCUE=1|0                    second, batched pass for pictures that got no question (default 1)
   RESCUE_BATCH=5                          pictures per rescue request (default 5): higher = fewer tokens
+  GEMINI_THINKING=low                     thinking level for Gemini 3 models (low|medium|high|default): low = faster,
+                                          fewer tokens. The blind review calls always keep the model's default.
+  GEMINI_FIRST_TIMEOUT=90                 seconds before moving on to the next model when one is hanging
   MEDIA_CHAT_ID=-100123...                private group/channel used as an IMAGE STORE (bot must be able to post).
                                           While a PDF is read, pictures are packed into zip files of IMAGE_BATCH pictures,
                                           posted there, and dropped from RAM; only the zip's file_id is kept. Practical mode
@@ -188,6 +191,8 @@ MAX_CHARS_SINGLE = 120_000  # Gemini Flash has a very large context; 28k was was
 MAX_CHARS_TOTAL = 300_000  # shared fairly between lectures in combined mode
 MIN_CHARS_PER_LECTURE = 4_000
 GEN_TIMEOUT_SECONDS = 150
+THINKING_LEVEL = os.environ.get("GEMINI_THINKING", "low").strip().lower()
+FIRST_TRY_TIMEOUT = max(20, _env_int("GEMINI_FIRST_TIMEOUT") or 90)
 MAX_SEEN_POINTS = 150
 
 # Practical (image) mode
@@ -1146,6 +1151,27 @@ def _retry_delay(msg: str) -> float:
         return 30.0
 
 
+# (key index, model) -> monotonic time until which it is tried LAST (slow / overloaded / missing). Never excluded.
+_PENALTY: dict[tuple[int, str], float] = {}
+
+
+def _penalize(model: str, seconds: float) -> None:
+    """A model-wide problem (not a quota): the next requests start with another model for a while."""
+    until = asyncio.get_running_loop().time() + seconds
+    for ki in range(len(GEMINI_KEYS)):
+        _PENALTY[(ki, model)] = until
+
+
+def _thinking_config(model: str):
+    """Gemini 3 models think at medium/high by default, which is slow. Lite models already default to minimal."""
+    if THINKING_LEVEL not in ("low", "medium", "high") or not model.startswith("gemini-3") or "lite" in model:
+        return None
+    try:
+        return types.ThinkingConfig(thinking_level=THINKING_LEVEL)
+    except Exception:  # noqa: BLE001 - old google-genai without thinking levels
+        return None
+
+
 async def generate_structured(prompt, schema: type[BaseModel], temperature: float = 0.4):
     """Call Gemini with a pydantic schema; fall back across models; retry transient failures.
 
@@ -1160,29 +1186,37 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
     `prompt` is a string or a list of contents/Parts (used for images in practical mode).
     """
     last_err: Exception | None = None
-    config = types.GenerateContentConfig(
+    base = dict(
         system_instruction=SYSTEM_PROMPT,
         temperature=temperature,
         response_mime_type="application/json",
         response_schema=schema,
         max_output_tokens=32768,
     )
+    careful = schema in (AmalyCheck, RescueReviewBatch)  # the accuracy gates keep the default thinking
     loop = asyncio.get_running_loop()
     # key-major order: a later key is used only when every model of the earlier keys is cooling down
     combos = [(ki, m) for ki in range(len(GEMINI_KEYS)) for m in MODELS]
     for _round in range(4):
         tried = 0
-        for ki, model in combos:
+        now = loop.time()
+        ordered = sorted(combos, key=lambda c: _PENALTY.get(c, 0.0) > now)  # stable: healthy ones keep their order
+        for position, (ki, model) in enumerate(ordered):
             until, _daily = _COOLDOWN.get((ki, model), (0.0, False))
             if until > loop.time():
                 continue
             tried += 1
+            has_backup = any(_COOLDOWN.get(c, (0.0, False))[0] <= loop.time() for c in ordered[position + 1 :])
+            limit = FIRST_TRY_TIMEOUT if has_backup else GEN_TIMEOUT_SECONDS + 15
+            thinking = None if careful else _thinking_config(model)
             for attempt in range(1, 3):
+                config = types.GenerateContentConfig(**base, **({"thinking_config": thinking} if thinking else {}))
                 try:
                     resp = await asyncio.wait_for(
                         get_client(ki).aio.models.generate_content(model=model, contents=prompt, config=config),
-                        timeout=GEN_TIMEOUT_SECONDS + 15,
+                        timeout=limit,
                     )
+                    _PENALTY.pop((ki, model), None)
                     return schema.model_validate_json(_strip_fences(resp.text or ""))
                 except (ValidationError, json.JSONDecodeError, ValueError) as e:
                     last_err = e
@@ -1190,6 +1224,7 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
                 except asyncio.TimeoutError as e:
                     last_err = e
                     logger.warning("Timeout from %s/key%d (attempt %s)", model, ki + 1, attempt)
+                    _penalize(model, 300)
                     break  # a slow model will not get faster; try the next one
                 except Exception as e:  # noqa: BLE001 - classified below
                     last_err = e
@@ -1202,15 +1237,23 @@ async def generate_structured(prompt, schema: type[BaseModel], temperature: floa
                             "%s/key%d quota hit (%s), cooling down %.0fs", model, ki + 1, "daily" if daily else "per-minute", wait_s
                         )
                         break  # next model / next key right away
+                    if thinking and "thinking" in msg:  # this model rejects the setting: same model without it
+                        thinking = None
+                        continue
                     kind = _classify_error(e)
                     logger.warning("%s/key%d failed (%s, %s): %s", model, ki + 1, attempt, kind, str(e)[:160])
                     if kind == "fatal":
                         raise GenerationError(str(e)) from e
                     if kind == "skip_model":
+                        _penalize(model, 3600)
                         break
                     if "deadline" in msg or "504" in msg:  # waiting again on a slow model wastes minutes
-                        _COOLDOWN[(ki, model)] = (loop.time() + 120, False)
+                        _penalize(model, 300)
                         break
+                    if any(k in msg for k in ("503", "unavailable", "overloaded", "high demand")):
+                        _penalize(model, 60)
+                        if has_backup:
+                            break  # another model answers faster than waiting for this one
                 await asyncio.sleep(1.5 * attempt)
 
         # every key/model was skipped or hit quota this round: wait for the soonest per-minute reset
@@ -2521,6 +2564,7 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
                     missed.append(img["page"])
             await emit(got)
 
+    running: list[asyncio.Task] = []
     try:
         for i, group in enumerate(groups):
             if abort.is_set():  # quota gone: do not download the rest
@@ -2531,12 +2575,13 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
             fetching = None
             if PRACTICAL_PREFETCH and i + 1 < len(groups):
                 fetching = asyncio.create_task(fetch_group(bot, groups[i + 1]))
-            group_results = await asyncio.gather(*(one(img, jpg) for img, jpg in zip(group, data)))
+            running = [asyncio.create_task(one(img, jpg)) for img, jpg in zip(group, data)]
             data_list, data = data, None
             if sink is None:
-                results.extend(group_results)
+                results.extend(await asyncio.gather(*running))
             else:
-                for img, jpg, (items_, bad_) in zip(group, data_list, group_results):
+                for img, jpg, task in zip(group, data_list, running):  # document order, sent one by one
+                    items_, bad_ = await task
                     failed_count += 1 if bad_ else 0
                     await emit(items_)
                     if not items_ and not bad_ and jpg is not None and not is_blank_picture(jpg):
@@ -2545,12 +2590,14 @@ async def produce_practical(images: list[dict], progress=None, vocab: str = "", 
                         else:
                             missed.append(img["page"])
                 await rescue()
-                del group_results
             if not PRACTICAL_PREFETCH and i + 1 < len(groups):
                 fetching = asyncio.create_task(fetch_group(bot, groups[i + 1]))
         if sink is not None:
             await rescue(everything=True)
     finally:
+        for task in running:  # cancelled or failed: stop spending tokens
+            if not task.done():
+                task.cancel()
         if fetching is not None and not fetching.done():
             fetching.cancel()
 
@@ -2862,10 +2909,16 @@ async def rescue_batch(
     ]
 
 
+_CATALOG_CACHE: dict[str, str] = {}
+
+
 async def build_catalog(lecture_text: str) -> str:
     """One cheap text call: every organism/stage the lecture names, so options come from the lecture itself."""
     if len(lecture_text.strip()) < 200:
         return ""
+    key = hashlib.sha256(lecture_text.encode("utf-8")).hexdigest()
+    if key in _CATALOG_CACHE:
+        return _CATALOG_CACHE[key]
     prompt = (
         "List every organism or specimen type that this lecture material describes and, where relevant, each of its "
         "life-cycle stages or forms, written as 'Genus species stage' (for example 'Entamoeba coli trophozoite', "
@@ -2882,7 +2935,10 @@ async def build_catalog(lecture_text: str) -> str:
         n = truncate(clean_inline(n), 60)
         if n and n.lower() not in {x.lower() for x in names}:
             names.append(n)
-    return "; ".join(names[:60])
+    if len(_CATALOG_CACHE) >= 100:
+        _CATALOG_CACHE.pop(next(iter(_CATALOG_CACHE)))
+    _CATALOG_CACHE[key] = "; ".join(names[:60])
+    return _CATALOG_CACHE[key]
 
 
 async def send_practical(message: Message, items: list[dict], start: int = 1, anonymous: bool = False, explain: bool = True, used: set[str] | None = None) -> None:
